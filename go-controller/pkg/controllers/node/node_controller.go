@@ -22,6 +22,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
 // localNodeQueueWorkers is the number of workers of the local node queue, the same as the shared
@@ -276,7 +277,23 @@ func (c *NodeController) reconcileNode(ctx context.Context, key string) error {
 	// specific networks, rather than retrying all later.
 	if netName == "" {
 		handlerKeys := c.handlers.GetKeys()
+		// Look up the current node once. Each handler can then scope its
+		// dispatch decision to networks that actually changed. This avoids a
+		// fan out to every registered network on every node event.
+		newNode, err := c.nodeLister.Get(nodeName)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		// Parse the current node's annotations once and reuse the result for
+		// every network below, instead of reparsing per network.
+		newState := c.annotationCache.updateNodeAnnotationState(newNode, false)
 		for _, networkName := range handlerKeys {
+			// A node delete has no new node to diff against. Fall back to
+			// dispatching every network. Each handler filters out networks
+			// it was never active on.
+			if newNode != nil && !c.networkNeedsReconcile(networkName, c.getCachedNode(networkName, nodeName), newNode, newState) {
+				continue
+			}
 			c.ReconcileNetwork(nodeName, networkName)
 		}
 		return nil
@@ -367,6 +384,98 @@ func (c *NodeController) reconcileNodeLocked(ctx context.Context, handler NodeHa
 	}
 
 	return c.reconcileUpdate(ctx, handler, oldNode, newNode, netName, oldState, newState)
+}
+
+// perNetworkScopedAnnotations lists the annotations that carry per-network
+// values in a single composite blob keyed by network name. networkNeedsReconcile
+// diffs these at the per-network-key level instead of treating any change to
+// the raw annotation as relevant to every network. The legacy layer2 gateway
+// tunnel ID annotation is included here only to keep a change to one
+// network's entry from forcing every other network to reconcile; it has no
+// dedicated per-network diff because no handler reconciles on it anymore.
+var perNetworkScopedAnnotations = map[string]bool{
+	util.OvnNetworkIDs:                         true,
+	types.UDNLayer2NodeGRLRPTunnelIDAnnotation: true,
+	util.OvnNodeL3GatewayConfig:                true,
+	types.NodeSubnetsAnnotation:                true,
+}
+
+// otherAnnotationsChanged returns true if any node annotation other than the
+// known per-network composite blobs differs between oldNode and newNode. A
+// handler's ReconcileNode can act on node-wide annotations (for example
+// chassis ID, node ID, transit switch port address, or host CIDRs) that are
+// not scoped to a single network. Treating any such change as relevant to
+// every network keeps the per-network dispatch filter conservative instead of
+// requiring it to enumerate every annotation every handler consumes.
+func otherAnnotationsChanged(oldNode, newNode *corev1.Node) bool {
+	oldAnnotations := oldNode.Annotations
+	newAnnotations := newNode.Annotations
+	for key, oldValue := range oldAnnotations {
+		if perNetworkScopedAnnotations[key] {
+			continue
+		}
+		if newValue, ok := newAnnotations[key]; !ok || newValue != oldValue {
+			return true
+		}
+	}
+	for key, newValue := range newAnnotations {
+		if perNetworkScopedAnnotations[key] {
+			continue
+		}
+		if oldValue, ok := oldAnnotations[key]; !ok || oldValue != newValue {
+			return true
+		}
+	}
+	return false
+}
+
+// otherNodeStateChanged returns true if non-annotation node state that
+// handlers act on changed between oldNode and newNode: the no-hostsubnet-nodes
+// label match (util.NoHostSubnet), the node's ProviderID, or a current
+// NodeNetworkUnavailable=true status condition. Handlers re-check
+// NodeNetworkUnavailable on every event until it clears, rather than only on
+// a transition, so its current value is treated as relevant here too.
+func otherNodeStateChanged(oldNode, newNode *corev1.Node) bool {
+	if util.NoHostSubnet(oldNode) != util.NoHostSubnet(newNode) {
+		return true
+	}
+	if oldNode.Spec.ProviderID != newNode.Spec.ProviderID {
+		return true
+	}
+	for _, cond := range newNode.Status.Conditions {
+		if cond.Type == corev1.NodeNetworkUnavailable && cond.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+// networkNeedsReconcile returns true when a network's dispatch should run for
+// a node update. oldNode is the controller's last cached node for the
+// network. It is nil when the network has no cached state from before.
+// newState is the annotation state for the current node, parsed once by the
+// caller and reused across every network to avoid reparsing per network.
+// A network with no cached state always needs reconciliation. The check
+// covers the active status for the network, any node-wide annotation change
+// (see otherAnnotationsChanged), other node-wide state a handler may act on
+// (see otherNodeStateChanged), and the per-network subnet and gateway
+// annotations, since those are the values a handler's ReconcileNode acts on.
+func (c *NodeController) networkNeedsReconcile(netName string, oldNode, newNode *corev1.Node, newState *NodeAnnotationState) bool {
+	if oldNode == nil {
+		return true
+	}
+	if c.nodeHasNetwork(netName, newNode.Name) != c.networkManager.NodeHasNetwork(newNode.Name, netName) {
+		return true
+	}
+	if otherAnnotationsChanged(oldNode, newNode) {
+		return true
+	}
+	if otherNodeStateChanged(oldNode, newNode) {
+		return true
+	}
+	oldState := c.annotationCache.updateNodeAnnotationState(oldNode, false)
+	return NodeSubnetAnnotationChangedForNetworkWithState(oldState, newState, netName) ||
+		GatewayAnnotationChangedForNetworkWithState(oldState, newState, netName)
 }
 
 // reconcileUpdate reconciles per-network node changes.
