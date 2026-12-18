@@ -72,6 +72,11 @@ type Interface interface {
 	// information without D-UDN filtering, use GetPrimaryNADForNamespace.
 	GetActiveNetworkForNamespace(namespace string) (util.NetInfo, error)
 
+	// GetActiveNetworkNameForNamespace applies the same checks as
+	// GetActiveNetworkForNamespace without copying the network. It returns
+	// an empty name when Dynamic UDN filters out the network.
+	GetActiveNetworkNameForNamespace(namespace string) (string, error)
+
 	// GetActiveNetworkForNamespaceFast returns the primary network for the
 	// namespace if any or the default network otherwise. It is faster than
 	// GetActiveNetworkForNamespace because it does not copy the network and it
@@ -285,6 +290,10 @@ func (nm defaultNetworkManager) Stop() {}
 
 func (nm defaultNetworkManager) GetActiveNetworkForNamespace(string) (util.NetInfo, error) {
 	return &util.DefaultNetInfo{}, nil
+}
+
+func (nm defaultNetworkManager) GetActiveNetworkNameForNamespace(string) (string, error) {
+	return types.DefaultNetworkName, nil
 }
 
 func (nm defaultNetworkManager) GetPrimaryNADForNamespace(_ string) (string, error) {

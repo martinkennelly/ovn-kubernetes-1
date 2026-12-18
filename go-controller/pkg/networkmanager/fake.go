@@ -174,6 +174,14 @@ func (fnm *FakeNetworkManager) GetActiveNetworkForNamespace(namespace string) (u
 	return network, nil
 }
 
+func (fnm *FakeNetworkManager) GetActiveNetworkNameForNamespace(namespace string) (string, error) {
+	network, err := fnm.GetActiveNetworkForNamespace(namespace)
+	if err != nil || network == nil {
+		return "", err
+	}
+	return network.GetNetworkName(), nil
+}
+
 func (fnm *FakeNetworkManager) GetPrimaryNADForNamespace(namespace string) (string, error) {
 	fnm.Lock()
 	defer fnm.Unlock()

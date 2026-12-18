@@ -119,23 +119,21 @@ func (a *PodAllocator) Init() error {
 	return nil
 }
 
-// getActiveNetworkForPod returns the active network for the given pod's namespace
-// and is a wrapper around GetActiveNetworkForNamespace
-func (a *PodAllocator) getActiveNetworkForPod(pod *corev1.Pod) (util.NetInfo, error) {
-	activeNetwork, err := a.networkManager.GetActiveNetworkForNamespace(pod.Namespace)
+func (a *PodAllocator) getActiveNetworkNameForPod(pod *corev1.Pod) (string, error) {
+	name, err := a.networkManager.GetActiveNetworkNameForNamespace(pod.Namespace)
 	if err != nil {
 		if util.IsInvalidPrimaryNetworkError(err) {
 			a.recordPodErrorEvent(pod, err)
 		}
-		return nil, err
+		return "", err
 	}
 	// Cluster manager pod allocation should always have an active network
-	if activeNetwork == nil {
+	if name == "" {
 		newErr := fmt.Errorf("no active network found for pod %s/%s", pod.Namespace, pod.Name)
 		a.recordPodErrorEvent(pod, newErr)
-		return nil, newErr
+		return "", newErr
 	}
-	return activeNetwork, nil
+	return name, nil
 
 }
 
@@ -215,13 +213,15 @@ func (a *PodAllocator) reconcile(ctx context.Context, old, new *corev1.Pod, rele
 	}
 
 	var activeNetwork util.NetInfo
-	var err error
 
 	if new != nil {
 		if a.netInfo.IsPrimaryNetwork() {
-			activeNetwork, err = a.getActiveNetworkForPod(pod)
+			name, err := a.getActiveNetworkNameForPod(pod)
 			if err != nil {
 				return fmt.Errorf("failed looking for an active network: %w", err)
+			}
+			if name == a.netInfo.GetNetworkName() {
+				activeNetwork = a.netInfo
 			}
 		}
 	} else if a.netInfo.IsPrimaryNetwork() {
