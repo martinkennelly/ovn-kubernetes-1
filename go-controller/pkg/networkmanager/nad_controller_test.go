@@ -1979,6 +1979,9 @@ func TestSyncAll(t *testing.T) {
 			if !tt.expectNADIgnored {
 				actualPrimaryNetwork, err := controller.Interface().GetActiveNetworkForNamespace("test")
 				g.Expect(err).ToNot(gomega.HaveOccurred())
+				name, err := controller.Interface().GetActiveNetworkNameForNamespace("test")
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(name).To(gomega.Equal(actualPrimaryNetwork.GetNetworkName()))
 				g.Expect(expectedPrimaryNetworks).To(gomega.HaveKey(actualPrimaryNetwork.GetNetworkName()))
 				expectedPrimaryNetwork := expectedPrimaryNetworks[actualPrimaryNetwork.GetNetworkName()]
 				g.Expect(util.AreNetworksCompatible(expectedPrimaryNetwork, actualPrimaryNetwork)).To(gomega.BeTrue())
@@ -3766,7 +3769,10 @@ func TestGetActiveNetworkForNamespace_ReturnsNotFoundWhenNamespaceAbsent(t *test
 		},
 	}
 
-	_, err := c.GetActiveNetworkForNamespace("missing-ns")
+	_, err := c.GetActiveNetworkNameForNamespace("missing-ns")
+	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+
+	_, err = c.GetActiveNetworkForNamespace("missing-ns")
 	g.Expect(err).To(gomega.HaveOccurred())
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 }

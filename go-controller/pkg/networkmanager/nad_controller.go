@@ -1339,27 +1339,45 @@ func (c *nadController) nadNeedsUpdate(oldNAD, newNAD *nettypes.NetworkAttachmen
 // Returns a NotFound error if the namespace is absent from the informer
 // cache (not necessarily definitively deleted).
 func (c *nadController) GetActiveNetworkForNamespace(namespace string) (util.NetInfo, error) {
+	network, primaryNAD, err := c.resolveActiveNetworkForNamespace(namespace)
+	if err != nil || network == nil {
+		return nil, err
+	}
+	// Keep caller mutations private and restrict the NADs to this namespace.
+	copy := util.NewMutableNetInfo(network)
+	if network.IsPrimaryNetwork() {
+		copy.SetNADs(primaryNAD)
+	}
+	return copy, nil
+}
+
+func (c *nadController) GetActiveNetworkNameForNamespace(namespace string) (string, error) {
+	network, _, err := c.resolveActiveNetworkForNamespace(namespace)
+	if err != nil || network == nil {
+		return "", err
+	}
+	return network.GetNetworkName(), nil
+}
+
+// The resolved network may be shared with other controllers. Do not mutate it.
+func (c *nadController) resolveActiveNetworkForNamespace(namespace string) (util.NetInfo, string, error) {
 	if !util.IsNetworkSegmentationSupportEnabled() {
-		return &util.DefaultNetInfo{}, nil
+		return &util.DefaultNetInfo{}, "", nil
 	}
 
 	// check if required UDN label is on namespace
 	ns, err := c.namespaceLister.Get(namespace)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get namespace %q: %w", namespace, err)
+		return nil, "", fmt.Errorf("failed to get namespace %q: %w", namespace, err)
 	}
 	if _, exists := ns.Labels[types.RequiredUDNNamespaceLabel]; !exists {
-		// UDN required label not set on namespace, assume default network.
-		// Return a copy of the live default network so callers see its managed
-		// state (e.g. pod-network advertisement) instead of a static, blank
-		// DefaultNetInfo. A copy keeps the shared managed object safe from caller
-		// mutation. Fall back to a blank DefaultNetInfo if the default network is
-		// not managed yet.
+		// Use the managed default network to preserve state such as pod-network
+		// advertisements. Fall back to a blank default network until it is managed.
 		network := c.networkController.getNetwork(types.DefaultNetworkName)
 		if network == nil {
-			return &util.DefaultNetInfo{}, nil
+			return &util.DefaultNetInfo{}, "", nil
 		}
-		return util.NewMutableNetInfo(network), nil
+		return network, "", nil
 	}
 
 	// primary UDN territory, check if our NAD controller to see if it has processed the network and if the
@@ -1367,22 +1385,20 @@ func (c *nadController) GetActiveNetworkForNamespace(namespace string) (util.Net
 	network, primaryNAD := c.getActiveNetworkForNamespace(namespace)
 	if network != nil && network.IsPrimaryNetwork() {
 		// primary UDN network found in network controller
-		copy := util.NewMutableNetInfo(network)
-		copy.SetNADs(primaryNAD)
-		return copy, nil
+		return network, primaryNAD, nil
 	}
 
 	// no network exists in the network manager
 	if primaryNAD != "" {
 		if config.OVNKubernetesFeature.EnableDynamicUDNAllocation {
 			// primary NAD exists, no network, and DUDN is enabled, treat this like the network doesn't exist
-			return nil, nil
+			return nil, "", nil
 		}
 		// primary NAD exists, but missing in network manager. This should never happen.
 		panic(fmt.Sprintf("NAD Controller broken consistency with Network Manager for primary NAD: %s", primaryNAD))
 	}
 
-	return nil, util.NewInvalidPrimaryNetworkError(namespace)
+	return nil, "", util.NewInvalidPrimaryNetworkError(namespace)
 }
 
 func (c *nadController) GetActiveNetworkForNamespaceFast(namespace string) util.NetInfo {
