@@ -89,6 +89,7 @@ type NodeController struct {
 	latestInformerNodeCache map[string]map[string]*corev1.Node
 	// annotationCache stores parsed annotation maps keyed by node.
 	annotationCache *NodeAnnotationCache
+	nodeUpdates     nodeUpdateObservation
 
 	startMu sync.Mutex
 	started bool
@@ -148,7 +149,10 @@ func NewNodeController(wf *factory.WatchFactory, networkManager networkmanager.I
 // nodeNeedsReconcile decides whether a node event is queued on the shared queue. Events of this
 // process's own node skip it: they are queued for every registered network directly on the local
 // queue, so they do not wait behind the remote nodes queued on the shared queue first.
-func (c *NodeController) nodeNeedsReconcile(_, newNode *corev1.Node) bool {
+func (c *NodeController) nodeNeedsReconcile(oldNode, newNode *corev1.Node) bool {
+	if oldNode != nil && oldNode.ResourceVersion != newNode.ResourceVersion {
+		c.nodeUpdates.record(c.name, oldNode, newNode)
+	}
 	if c.localNodeController == nil || newNode.Name != c.nodeName {
 		return true
 	}
