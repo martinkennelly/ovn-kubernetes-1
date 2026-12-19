@@ -378,6 +378,9 @@ func (oc *Layer3UserDefinedNetworkController) Stop() {
 	oc.unregisterEgressIPNetwork()
 	oc.DeregisterServiceNetwork()
 	oc.DeregisterNodeHandler()
+	if oc.unregisterPodHandler != nil {
+		oc.unregisterPodHandler()
+	}
 	close(oc.stopChan)
 	oc.stopChan = nil
 	oc.cancelableCtx.Cancel()

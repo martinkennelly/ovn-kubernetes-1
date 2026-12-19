@@ -49,6 +49,7 @@ import (
 	lsm "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/logical_switch_manager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/routeimport"
 	zoneic "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/zone_interconnect"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/poddispatch"
 	ovnretry "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -58,6 +59,7 @@ import (
 
 // CommonNetworkControllerInfo structure is place holder for all fields shared among controllers.
 type CommonNetworkControllerInfo struct {
+	PodEvents    *poddispatch.Distributor
 	client       clientset.Interface
 	kube         *kube.KubeOVN
 	watchFactory *factory.WatchFactory
@@ -112,7 +114,8 @@ type BaseNetworkController struct {
 	nodeAnnotationCache *nodecontroller.NodeAnnotationCache
 
 	// pod events factory handler
-	podHandler *factory.Handler
+	podHandler           *factory.Handler
+	unregisterPodHandler func()
 	// namespace events factory Handler
 	namespaceHandler *factory.Handler
 
