@@ -250,6 +250,12 @@ func (cm *ClusterManager) Start(ctx context.Context) error {
 		return err
 	}
 
+	if cm.udnClusterManager != nil && cm.udnClusterManager.podEvents != nil {
+		if err := cm.udnClusterManager.podEvents.Start(); err != nil {
+			return fmt.Errorf("watching pods for cluster-manager network allocators: %w", err)
+		}
+	}
+
 	// Start networkManager before other controllers
 	if err := cm.networkManager.Start(); err != nil {
 		return err
@@ -345,6 +351,9 @@ func (cm *ClusterManager) Start(ctx context.Context) error {
 // Stop the cluster manager.
 func (cm *ClusterManager) Stop() {
 	klog.Info("Stopping the cluster manager")
+	if cm.udnClusterManager != nil && cm.udnClusterManager.podEvents != nil {
+		cm.udnClusterManager.podEvents.Stop()
+	}
 	cm.defaultNetClusterController.Stop()
 	cm.nodeAllocationController.Stop()
 
