@@ -6,6 +6,7 @@ package retry
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
@@ -55,6 +57,48 @@ func (h *terminalPodEventHandler) IsObjectInTerminalState(obj interface{}) bool 
 }
 
 func (h *terminalPodEventHandler) FilterOutResource(interface{}) bool { return false }
+
+func TestWatchWithStartsRetriesAfterRegistration(t *testing.T) {
+	stop := make(chan struct{})
+	var done sync.WaitGroup
+	t.Cleanup(func() {
+		close(stop)
+		done.Wait()
+	})
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "pod"}}
+	handler := &terminalPodEventHandler{pod: pod}
+	r := NewRetryFramework("test", stop, &done, nil, &ResourceHandler{ObjType: factory.PodType, EventHandler: handler})
+	registrationErr := errors.New("registration failed")
+	_, err := r.WatchWith(t.Context(), "network", func(context.Context, string, cache.ResourceEventHandler, func(context.Context, []interface{}) error) (func(), error) {
+		return nil, registrationErr
+	})
+	require.ErrorIs(t, err, registrationErr)
+	noRetryLoop := make(chan struct{})
+	go func() {
+		done.Wait()
+		close(noRetryLoop)
+	}()
+	select {
+	case <-noRetryLoop:
+	case <-time.After(time.Second):
+		t.Fatal("retry loop started after failed registration")
+	}
+
+	unregistered := false
+	unregister, err := r.WatchWith(t.Context(), "network", func(ctx context.Context, key string, events cache.ResourceEventHandler, syncExisting func(context.Context, []interface{}) error) (func(), error) {
+		require.Equal(t, "network", key)
+		require.NoError(t, syncExisting(ctx, []interface{}{pod}))
+		events.OnAdd(pod, true)
+		return func() { unregistered = true }, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, handler.adds)
+	r.RequestRetryObjs()
+	require.Eventually(t, func() bool { return len(r.retryChan) == 0 }, time.Second, time.Millisecond)
+	unregister()
+	require.True(t, unregistered)
+}
 
 func TestResourceRetryCompletedPod(t *testing.T) {
 	for _, tc := range []struct {

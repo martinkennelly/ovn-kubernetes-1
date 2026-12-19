@@ -571,286 +571,313 @@ func (r *RetryFramework) WatchResourceFiltered(namespaceForFilteredHandler strin
 			"Cannot watch this resource", r.name, r.ResourceHandler.ObjType)
 	}
 
-	// create the actual watcher
-	handler, err := addHandlerFunc(
-		namespaceForFilteredHandler,     // filter out objects not in this namespace
-		labelSelectorForFilteredHandler, // filter out objects not matching these labels
-		cache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj interface{}) {
-				if r.ResourceHandler.FilterOutResource(obj) {
-					return
-				}
-				r.ResourceHandler.RecordAddEvent(obj)
-
-				key, err := GetResourceKey(obj)
-				if err != nil {
-					klog.Errorf("%s: upon add event for %s: %v", r.name, r.ResourceHandler.ObjType, err)
-					return
-				}
-				klog.V(5).Infof("%s: add event received for %s %s", r.name, r.ResourceHandler.ObjType, key)
-
-				r.DoWithLock(key, func(key string) {
-					// This only applies to pod watchers (pods + dynamic network policy handlers watching pods):
-					// if the watching controller restarts, it will get all the add events with completed pods
-					if r.ResourceHandler.IsObjectInTerminalState(obj) {
-						r.processObjectInTerminalState(obj, key, resourceEventAdd)
-						return
-					}
-
-					retryObj := r.initRetryObjWithAdd(obj, key)
-					// If there is a delete entry with the same key, we got an add event for an object
-					// with the same name as a previous object that failed deletion.
-					// Destroy the old object before we add the new one.
-					if retryObj.oldObj != nil {
-						klog.Infof("%s: detected stale object during new object"+
-							" add of type %s with the same key: %s", r.name,
-							r.ResourceHandler.ObjType, key)
-						internalCacheEntry := r.ResourceHandler.GetInternalCacheEntry(obj)
-						if err := r.ResourceHandler.DeleteResource(context.Background(), retryObj.oldObj, internalCacheEntry); err != nil {
-							klog.Errorf("%s: failed to delete old object %s of type %s,"+
-								" during add event: %v", r.name, key, r.ResourceHandler.ObjType, err)
-							r.ResourceHandler.RecordErrorEvent(obj, "ErrorDeletingResource", err)
-							r.increaseFailedAttemptsCounter(retryObj)
-							return
-						}
-						r.removeDeleteFromRetryObj(retryObj)
-					}
-					start := time.Now()
-					if err := r.ResourceHandler.AddResource(context.Background(), obj, false); err != nil {
-						if !ovntypes.IsSuppressedError(err) {
-							klog.Errorf("%s: failed to create %s %s, error: %v", r.name, r.ResourceHandler.ObjType, key, err)
-							r.ResourceHandler.RecordErrorEvent(obj, "ErrorAddingResource", err)
-						} else {
-							klog.Infof("%s: failed to create %s %s, error: %v", r.name, r.ResourceHandler.ObjType, key, err)
-						}
-						r.increaseFailedAttemptsCounter(retryObj)
-						return
-					}
-					klog.V(5).Infof("%s: creating %s %s took: %v", r.name, r.ResourceHandler.ObjType, key, time.Since(start))
-					// delete retryObj if handling was successful
-					r.DeleteRetryObj(key)
-					r.ResourceHandler.RecordSuccessEvent(obj)
-				})
-			},
-			UpdateFunc: func(old, newer interface{}) {
-				if r.ResourceHandler.FilterOutResource(old) && r.ResourceHandler.FilterOutResource(newer) {
-					return
-				}
-				// skip the whole update if old and newer are equal
-				areEqual, err := r.ResourceHandler.AreResourcesEqual(old, newer)
-				if err != nil {
-					klog.Errorf("%s: could not compare old and newer resource objects of type %s: %v",
-						r.name, r.ResourceHandler.ObjType, err)
-					return
-				}
-				if areEqual {
-					return
-				}
-				r.ResourceHandler.RecordUpdateEvent(newer)
-
-				// get the object keys for newer and old (expected to be the same)
-				newKey, err := GetResourceKey(newer)
-				if err != nil {
-					klog.Errorf("%s: update of %s failed when looking up key of new obj: %v",
-						r.name, r.ResourceHandler.ObjType, err)
-					return
-				}
-				oldKey, err := GetResourceKey(old)
-				if err != nil {
-					klog.Errorf("%s: update of %s failed when looking up key of old obj: %v",
-						r.name, r.ResourceHandler.ObjType, err)
-					return
-				}
-				if newKey != oldKey {
-					klog.Errorf("%s: could not update resource object of type %s: the key was changed from %s to %s",
-						r.name, r.ResourceHandler.ObjType, oldKey, newKey)
-					return
-				}
-
-				// skip the whole update if the new object doesn't exist anymore in the API server
-				latest, err := r.ResourceHandler.GetResourceFromInformerCache(newKey)
-				if err != nil {
-					// When processing an object in terminal state there is a chance that it was already removed from
-					// the API server. Since delete events for objects in terminal state are skipped delete it here.
-					// This only applies to pod watchers (pods + dynamic network policy handlers watching pods).
-					if apierrors.IsNotFound(err) {
-						if r.ResourceHandler.IsObjectInTerminalState(newer) {
-							klog.V(5).Infof("%s: %s %s is in terminal state but no longer exists in informer cache, removing",
-								r.name, r.ResourceHandler.ObjType, newKey)
-							r.DoWithLock(newKey, func(_ string) {
-								r.processObjectInTerminalState(newer, newKey, resourceEventUpdate)
-							})
-						} else {
-							klog.V(5).Infof("%s: ignoring update event for %s %s as it was not found in"+
-								" informer cache and is not in a terminal state", r.name, r.ResourceHandler.ObjType, newKey)
-						}
-					} else {
-						// This should never happen. The cache storage backend type cannot return any error
-						// other than not found
-						klog.Errorf("%s: unhandled error while trying to retrieve %s %s from informer cache: %v",
-							r.name, r.ResourceHandler.ObjType, newKey, err)
-					}
-					return
-				}
-
-				klog.V(5).Infof("%s: update event received for %s %s", r.name, r.ResourceHandler.ObjType, newKey)
-				r.DoWithLock(newKey, func(key string) {
-					// STEP 1:
-					// Delete existing (old) object if:
-					// a) it has a retry entry marked for deletion and doesn't use update or
-					// b) the resource is in terminal state (e.g. pod is completed) or
-					// c) this resource type has no update function, so an update means delete old obj and add new one
-					//
-					retryEntryOrNil, found := r.getRetryObj(key)
-					// retryEntryOrNil may be nil if found=false
-
-					if found && retryEntryOrNil.oldObj != nil {
-						// [step 1a] there is a retry entry marked for deletion
-						klog.Infof("%s: found retry entry for %s %s marked for deletion: will delete the object",
-							r.name, r.ResourceHandler.ObjType, oldKey)
-						if err := r.ResourceHandler.DeleteResource(context.Background(), retryEntryOrNil.oldObj,
-							retryEntryOrNil.config); err != nil {
-							klog.Errorf("%s: failed to delete stale object %s, during update: %v", r.name, oldKey, err)
-							r.ResourceHandler.RecordErrorEvent(retryEntryOrNil.oldObj, "ErrorDeletingResource", err)
-							retryEntry := r.initRetryObjWithAdd(latest, key)
-							r.increaseFailedAttemptsCounter(retryEntry)
-							return
-						}
-						// remove the old object from retry entry since it was correctly deleted
-						if found {
-							r.removeDeleteFromRetryObj(retryEntryOrNil)
-						}
-					} else if r.ResourceHandler.IsObjectInTerminalState(latest) { // check the latest status on newer
-						// [step 1b] The object is in a terminal state: delete it from the cluster,
-						// delete its retry entry and return. This only applies to pod watchers
-						// (pods + dynamic network policy handlers watching pods).
-						r.processObjectInTerminalState(latest, key, resourceEventUpdate)
-						return
-
-					} else if !r.ResourceHandler.HasUpdateFunc {
-						// [step 1c] if this resource type has no update function,
-						// delete old obj and in step 2 add the new one
-						var existingCacheEntry interface{}
-						if found {
-							existingCacheEntry = retryEntryOrNil.config
-						}
-						klog.V(5).Infof("%s: deleting old %s of type %s during update", r.name, oldKey, r.ResourceHandler.ObjType)
-						if err := r.ResourceHandler.DeleteResource(context.Background(), old, existingCacheEntry); err != nil {
-							klog.Errorf("%s: failed to delete %s %s, during update: %v",
-								r.name, r.ResourceHandler.ObjType, oldKey, err)
-							r.ResourceHandler.RecordErrorEvent(old, "ErrorDeletingResource", err)
-							retryEntry := r.initRetryObjWithDelete(old, key, nil, false)
-							r.initRetryObjWithAdd(latest, key)
-							r.increaseFailedAttemptsCounter(retryEntry)
-							return
-						}
-						// remove the old object from retry entry since it was correctly deleted
-						if found {
-							r.removeDeleteFromRetryObj(retryEntryOrNil)
-						}
-					}
-					// STEP 2:
-					// Execute the update function for this resource type; resort to add if no update
-					// function is available.
-					if r.ResourceHandler.HasUpdateFunc {
-						// if this resource type has an update func, just call the update function
-						if err := r.ResourceHandler.UpdateResource(context.Background(), old, latest, found); err != nil {
-							if !ovntypes.IsSuppressedError(err) {
-								klog.Errorf("%s: failed to update %s, old=%s, new=%s, error: %v",
-									r.name, r.ResourceHandler.ObjType, oldKey, newKey, err)
-								r.ResourceHandler.RecordErrorEvent(latest, "ErrorUpdatingResource", err)
-							} else {
-								klog.V(5).Infof("%s: failed to update %s, old=%s, new=%s, error: %v",
-									r.name, r.ResourceHandler.ObjType, oldKey, newKey, err)
-							}
-							var retryEntry *retryObjEntry
-							if r.ResourceHandler.NeedsUpdateDuringRetry {
-								retryEntry = r.initRetryObjWithUpdate(old, latest, key)
-							} else {
-								retryEntry = r.initRetryObjWithAdd(latest, key)
-							}
-							r.increaseFailedAttemptsCounter(retryEntry)
-							return
-						}
-					} else { // we previously deleted old object, now let's add the new one
-						if err := r.ResourceHandler.AddResource(context.Background(), latest, false); err != nil {
-							retryEntry := r.initRetryObjWithAdd(latest, key)
-							r.increaseFailedAttemptsCounter(retryEntry)
-							if !ovntypes.IsSuppressedError(err) {
-								klog.Errorf("%s: failed to add %s %s, during update: %v",
-									r.name, r.ResourceHandler.ObjType, newKey, err)
-								r.ResourceHandler.RecordErrorEvent(latest, "ErrorAddingResource", err)
-							} else {
-								klog.Infof("%s: failed to add %s %s, during update: %v",
-									r.name, r.ResourceHandler.ObjType, newKey, err)
-							}
-							return
-						}
-					}
-					r.DeleteRetryObj(key)
-					r.ResourceHandler.RecordSuccessEvent(latest)
-				})
-			},
-			DeleteFunc: func(obj interface{}) {
-				var filterOut bool
-				if handler, ok := r.ResourceHandler.EventHandler.(deleteResourceFilter); ok {
-					filterOut = handler.FilterOutDeleteResource(obj)
-				} else {
-					filterOut = r.ResourceHandler.FilterOutResource(obj)
-				}
-				if filterOut {
-					return
-				}
-				r.ResourceHandler.RecordDeleteEvent(obj)
-				key, err := GetResourceKey(obj)
-				if err != nil {
-					klog.Errorf("%s: delete of %s failed: %v", r.name, r.ResourceHandler.ObjType, err)
-					return
-				}
-				klog.V(5).Infof("%s: delete event received for %s %s", r.name, r.ResourceHandler.ObjType, key)
-				// If object is in terminal state, we would have already deleted it during update.
-				// No reason to attempt to delete it here again.
-				if r.ResourceHandler.IsObjectInTerminalState(obj) {
-					// If object is in terminal state, check if we have already processed it in a previous update.
-					// We cannot blindly handle multiple delete operations for the same pod currently. There can be races
-					// where other pod handlers are removing IP addresses from address sets when they shouldn't be, etc.
-					// See: https://github.com/ovn-kubernetes/ovn-kubernetes/pull/3318#issuecomment-1349804450
-					if _, loaded := r.terminatedObjects.LoadAndDelete(key); loaded {
-						// object was already terminated
-						klog.V(5).Infof("%s: ignoring delete event for resource in terminal state %s %s",
-							r.name, r.ResourceHandler.ObjType, key)
-						return
-					}
-				}
-				r.DoWithLock(key, func(key string) {
-					internalCacheEntry := r.ResourceHandler.GetInternalCacheEntry(obj)
-					retryEntry := r.initRetryObjWithDelete(obj, key, internalCacheEntry, false) // set up the retry obj for deletion
-					if err = r.ResourceHandler.DeleteResource(context.Background(), obj, internalCacheEntry); err != nil {
-						r.increaseFailedAttemptsCounter(retryEntry)
-						klog.Errorf("%s: failed to delete %s %s, error: %v", r.name, r.ResourceHandler.ObjType, key, err)
-						return
-					}
-					r.DeleteRetryObj(key)
-					r.ResourceHandler.RecordSuccessEvent(obj)
-				})
-			},
-		},
-		r.ResourceHandler.SyncFunc) // processes all existing objects at startup
-
+	handler, err := registerAndRetry(r, func(handler cache.ResourceEventHandler, syncExisting func(context.Context, []interface{}) error) (*factory.Handler, error) {
+		return addHandlerFunc(namespaceForFilteredHandler, labelSelectorForFilteredHandler, handler, syncExisting)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("%s: watchResource for resource %v. "+
 			"Failed addHandlerFunc: %v", r.name, r.ResourceHandler.ObjType, err)
 	}
 
-	// track the retry entries and every 30 seconds (or upon explicit request) check if any objects
-	// need to be retried
+	return handler, nil
+}
+
+// RegisterHandler attaches callbacks to an event source and returns the function
+// that detaches them. Registration completes the initial sync before delivery.
+type RegisterHandler func(ctx context.Context, key string, handler cache.ResourceEventHandler,
+	syncExisting func(context.Context, []interface{}) error,
+) (unregister func(), err error)
+
+// WatchWith registers a handler with a shared event source and starts its retry
+// loop after registration succeeds. The caller owns the returned unregister function.
+func (r *RetryFramework) WatchWith(ctx context.Context, key string, register RegisterHandler) (func(), error) {
+	return registerAndRetry(r, func(handler cache.ResourceEventHandler, syncExisting func(context.Context, []interface{}) error) (func(), error) {
+		return register(ctx, key, handler, syncExisting)
+	})
+}
+
+// The direct watch returns a factory handler, while a shared event source
+// returns an unregister function. Both install callbacks before starting retries.
+func registerAndRetry[T any](r *RetryFramework, register func(cache.ResourceEventHandler, func(context.Context, []interface{}) error) (T, error)) (T, error) {
+	registration, err := register(r.eventHandler(), r.ResourceHandler.SyncFunc)
+	if err != nil {
+		return registration, err
+	}
+	r.startRetryLoop()
+	return registration, nil
+}
+
+// startRetryLoop processes entries created by the resource event handlers.
+func (r *RetryFramework) startRetryLoop() {
 	r.doneWg.Add(1)
 	go func() {
 		defer r.doneWg.Done()
 		r.periodicallyRetryResources()
 	}()
+}
 
-	return handler, nil
+// eventHandler returns the callbacks used by a watch or other event source.
+func (r *RetryFramework) eventHandler() cache.ResourceEventHandler {
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			if r.ResourceHandler.FilterOutResource(obj) {
+				return
+			}
+			r.ResourceHandler.RecordAddEvent(obj)
+
+			key, err := GetResourceKey(obj)
+			if err != nil {
+				klog.Errorf("%s: upon add event for %s: %v", r.name, r.ResourceHandler.ObjType, err)
+				return
+			}
+			klog.V(5).Infof("%s: add event received for %s %s", r.name, r.ResourceHandler.ObjType, key)
+
+			r.DoWithLock(key, func(key string) {
+				// This only applies to pod watchers (pods + dynamic network policy handlers watching pods):
+				// if the watching controller restarts, it will get all the add events with completed pods
+				if r.ResourceHandler.IsObjectInTerminalState(obj) {
+					r.processObjectInTerminalState(obj, key, resourceEventAdd)
+					return
+				}
+
+				retryObj := r.initRetryObjWithAdd(obj, key)
+				// If there is a delete entry with the same key, we got an add event for an object
+				// with the same name as a previous object that failed deletion.
+				// Destroy the old object before we add the new one.
+				if retryObj.oldObj != nil {
+					klog.Infof("%s: detected stale object during new object"+
+						" add of type %s with the same key: %s", r.name,
+						r.ResourceHandler.ObjType, key)
+					internalCacheEntry := r.ResourceHandler.GetInternalCacheEntry(obj)
+					if err := r.ResourceHandler.DeleteResource(context.Background(), retryObj.oldObj, internalCacheEntry); err != nil {
+						klog.Errorf("%s: failed to delete old object %s of type %s,"+
+							" during add event: %v", r.name, key, r.ResourceHandler.ObjType, err)
+						r.ResourceHandler.RecordErrorEvent(obj, "ErrorDeletingResource", err)
+						r.increaseFailedAttemptsCounter(retryObj)
+						return
+					}
+					r.removeDeleteFromRetryObj(retryObj)
+				}
+				start := time.Now()
+				if err := r.ResourceHandler.AddResource(context.Background(), obj, false); err != nil {
+					if !ovntypes.IsSuppressedError(err) {
+						klog.Errorf("%s: failed to create %s %s, error: %v", r.name, r.ResourceHandler.ObjType, key, err)
+						r.ResourceHandler.RecordErrorEvent(obj, "ErrorAddingResource", err)
+					} else {
+						klog.Infof("%s: failed to create %s %s, error: %v", r.name, r.ResourceHandler.ObjType, key, err)
+					}
+					r.increaseFailedAttemptsCounter(retryObj)
+					return
+				}
+				klog.V(5).Infof("%s: creating %s %s took: %v", r.name, r.ResourceHandler.ObjType, key, time.Since(start))
+				// delete retryObj if handling was successful
+				r.DeleteRetryObj(key)
+				r.ResourceHandler.RecordSuccessEvent(obj)
+			})
+		},
+		UpdateFunc: func(old, newer interface{}) {
+			if r.ResourceHandler.FilterOutResource(old) && r.ResourceHandler.FilterOutResource(newer) {
+				return
+			}
+			// skip the whole update if old and newer are equal
+			areEqual, err := r.ResourceHandler.AreResourcesEqual(old, newer)
+			if err != nil {
+				klog.Errorf("%s: could not compare old and newer resource objects of type %s: %v",
+					r.name, r.ResourceHandler.ObjType, err)
+				return
+			}
+			if areEqual {
+				return
+			}
+			r.ResourceHandler.RecordUpdateEvent(newer)
+
+			// get the object keys for newer and old (expected to be the same)
+			newKey, err := GetResourceKey(newer)
+			if err != nil {
+				klog.Errorf("%s: update of %s failed when looking up key of new obj: %v",
+					r.name, r.ResourceHandler.ObjType, err)
+				return
+			}
+			oldKey, err := GetResourceKey(old)
+			if err != nil {
+				klog.Errorf("%s: update of %s failed when looking up key of old obj: %v",
+					r.name, r.ResourceHandler.ObjType, err)
+				return
+			}
+			if newKey != oldKey {
+				klog.Errorf("%s: could not update resource object of type %s: the key was changed from %s to %s",
+					r.name, r.ResourceHandler.ObjType, oldKey, newKey)
+				return
+			}
+
+			// skip the whole update if the new object doesn't exist anymore in the API server
+			latest, err := r.ResourceHandler.GetResourceFromInformerCache(newKey)
+			if err != nil {
+				// When processing an object in terminal state there is a chance that it was already removed from
+				// the API server. Since delete events for objects in terminal state are skipped delete it here.
+				// This only applies to pod watchers (pods + dynamic network policy handlers watching pods).
+				if apierrors.IsNotFound(err) {
+					if r.ResourceHandler.IsObjectInTerminalState(newer) {
+						klog.V(5).Infof("%s: %s %s is in terminal state but no longer exists in informer cache, removing",
+							r.name, r.ResourceHandler.ObjType, newKey)
+						r.DoWithLock(newKey, func(_ string) {
+							r.processObjectInTerminalState(newer, newKey, resourceEventUpdate)
+						})
+					} else {
+						klog.V(5).Infof("%s: ignoring update event for %s %s as it was not found in"+
+							" informer cache and is not in a terminal state", r.name, r.ResourceHandler.ObjType, newKey)
+					}
+				} else {
+					// This should never happen. The cache storage backend type cannot return any error
+					// other than not found
+					klog.Errorf("%s: unhandled error while trying to retrieve %s %s from informer cache: %v",
+						r.name, r.ResourceHandler.ObjType, newKey, err)
+				}
+				return
+			}
+
+			klog.V(5).Infof("%s: update event received for %s %s", r.name, r.ResourceHandler.ObjType, newKey)
+			r.DoWithLock(newKey, func(key string) {
+				// STEP 1:
+				// Delete existing (old) object if:
+				// a) it has a retry entry marked for deletion and doesn't use update or
+				// b) the resource is in terminal state (e.g. pod is completed) or
+				// c) this resource type has no update function, so an update means delete old obj and add new one
+				//
+				retryEntryOrNil, found := r.getRetryObj(key)
+				// retryEntryOrNil may be nil if found=false
+
+				if found && retryEntryOrNil.oldObj != nil {
+					// [step 1a] there is a retry entry marked for deletion
+					klog.Infof("%s: found retry entry for %s %s marked for deletion: will delete the object",
+						r.name, r.ResourceHandler.ObjType, oldKey)
+					if err := r.ResourceHandler.DeleteResource(context.Background(), retryEntryOrNil.oldObj,
+						retryEntryOrNil.config); err != nil {
+						klog.Errorf("%s: failed to delete stale object %s, during update: %v", r.name, oldKey, err)
+						r.ResourceHandler.RecordErrorEvent(retryEntryOrNil.oldObj, "ErrorDeletingResource", err)
+						retryEntry := r.initRetryObjWithAdd(latest, key)
+						r.increaseFailedAttemptsCounter(retryEntry)
+						return
+					}
+					// remove the old object from retry entry since it was correctly deleted
+					if found {
+						r.removeDeleteFromRetryObj(retryEntryOrNil)
+					}
+				} else if r.ResourceHandler.IsObjectInTerminalState(latest) { // check the latest status on newer
+					// [step 1b] The object is in a terminal state: delete it from the cluster,
+					// delete its retry entry and return. This only applies to pod watchers
+					// (pods + dynamic network policy handlers watching pods).
+					r.processObjectInTerminalState(latest, key, resourceEventUpdate)
+					return
+
+				} else if !r.ResourceHandler.HasUpdateFunc {
+					// [step 1c] if this resource type has no update function,
+					// delete old obj and in step 2 add the new one
+					var existingCacheEntry interface{}
+					if found {
+						existingCacheEntry = retryEntryOrNil.config
+					}
+					klog.V(5).Infof("%s: deleting old %s of type %s during update", r.name, oldKey, r.ResourceHandler.ObjType)
+					if err := r.ResourceHandler.DeleteResource(context.Background(), old, existingCacheEntry); err != nil {
+						klog.Errorf("%s: failed to delete %s %s, during update: %v",
+							r.name, r.ResourceHandler.ObjType, oldKey, err)
+						r.ResourceHandler.RecordErrorEvent(old, "ErrorDeletingResource", err)
+						retryEntry := r.initRetryObjWithDelete(old, key, nil, false)
+						r.initRetryObjWithAdd(latest, key)
+						r.increaseFailedAttemptsCounter(retryEntry)
+						return
+					}
+					// remove the old object from retry entry since it was correctly deleted
+					if found {
+						r.removeDeleteFromRetryObj(retryEntryOrNil)
+					}
+				}
+				// STEP 2:
+				// Execute the update function for this resource type; resort to add if no update
+				// function is available.
+				if r.ResourceHandler.HasUpdateFunc {
+					// if this resource type has an update func, just call the update function
+					if err := r.ResourceHandler.UpdateResource(context.Background(), old, latest, found); err != nil {
+						if !ovntypes.IsSuppressedError(err) {
+							klog.Errorf("%s: failed to update %s, old=%s, new=%s, error: %v",
+								r.name, r.ResourceHandler.ObjType, oldKey, newKey, err)
+							r.ResourceHandler.RecordErrorEvent(latest, "ErrorUpdatingResource", err)
+						} else {
+							klog.V(5).Infof("%s: failed to update %s, old=%s, new=%s, error: %v",
+								r.name, r.ResourceHandler.ObjType, oldKey, newKey, err)
+						}
+						var retryEntry *retryObjEntry
+						if r.ResourceHandler.NeedsUpdateDuringRetry {
+							retryEntry = r.initRetryObjWithUpdate(old, latest, key)
+						} else {
+							retryEntry = r.initRetryObjWithAdd(latest, key)
+						}
+						r.increaseFailedAttemptsCounter(retryEntry)
+						return
+					}
+				} else { // we previously deleted old object, now let's add the new one
+					if err := r.ResourceHandler.AddResource(context.Background(), latest, false); err != nil {
+						retryEntry := r.initRetryObjWithAdd(latest, key)
+						r.increaseFailedAttemptsCounter(retryEntry)
+						if !ovntypes.IsSuppressedError(err) {
+							klog.Errorf("%s: failed to add %s %s, during update: %v",
+								r.name, r.ResourceHandler.ObjType, newKey, err)
+							r.ResourceHandler.RecordErrorEvent(latest, "ErrorAddingResource", err)
+						} else {
+							klog.Infof("%s: failed to add %s %s, during update: %v",
+								r.name, r.ResourceHandler.ObjType, newKey, err)
+						}
+						return
+					}
+				}
+				r.DeleteRetryObj(key)
+				r.ResourceHandler.RecordSuccessEvent(latest)
+			})
+		},
+		DeleteFunc: func(obj interface{}) {
+			var filterOut bool
+			if handler, ok := r.ResourceHandler.EventHandler.(deleteResourceFilter); ok {
+				filterOut = handler.FilterOutDeleteResource(obj)
+			} else {
+				filterOut = r.ResourceHandler.FilterOutResource(obj)
+			}
+			if filterOut {
+				return
+			}
+			r.ResourceHandler.RecordDeleteEvent(obj)
+			key, err := GetResourceKey(obj)
+			if err != nil {
+				klog.Errorf("%s: delete of %s failed: %v", r.name, r.ResourceHandler.ObjType, err)
+				return
+			}
+			klog.V(5).Infof("%s: delete event received for %s %s", r.name, r.ResourceHandler.ObjType, key)
+			// If object is in terminal state, we would have already deleted it during update.
+			// No reason to attempt to delete it here again.
+			if r.ResourceHandler.IsObjectInTerminalState(obj) {
+				// If object is in terminal state, check if we have already processed it in a previous update.
+				// We cannot blindly handle multiple delete operations for the same pod currently. There can be races
+				// where other pod handlers are removing IP addresses from address sets when they shouldn't be, etc.
+				// See: https://github.com/ovn-kubernetes/ovn-kubernetes/pull/3318#issuecomment-1349804450
+				if _, loaded := r.terminatedObjects.LoadAndDelete(key); loaded {
+					// object was already terminated
+					klog.V(5).Infof("%s: ignoring delete event for resource in terminal state %s %s",
+						r.name, r.ResourceHandler.ObjType, key)
+					return
+				}
+			}
+			r.DoWithLock(key, func(key string) {
+				internalCacheEntry := r.ResourceHandler.GetInternalCacheEntry(obj)
+				retryEntry := r.initRetryObjWithDelete(obj, key, internalCacheEntry, false) // set up the retry obj for deletion
+				if err = r.ResourceHandler.DeleteResource(context.Background(), obj, internalCacheEntry); err != nil {
+					r.increaseFailedAttemptsCounter(retryEntry)
+					klog.Errorf("%s: failed to delete %s %s, error: %v", r.name, r.ResourceHandler.ObjType, key, err)
+					return
+				}
+				r.DeleteRetryObj(key)
+				r.ResourceHandler.RecordSuccessEvent(obj)
+			})
+		},
+	}
 }
 
 // RequeuePendingPods enqueues all Pending pods into the retryPods associated with netInfo.
