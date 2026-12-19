@@ -723,7 +723,7 @@ func (ncc *networkClusterController) Start(ctx context.Context) error {
 }
 
 func (ncc *networkClusterController) watchPods(ctx context.Context) error {
-	if ncc.IsPrimaryNetwork() && ncc.podEvents != nil {
+	if ncc.podEvents != nil {
 		unregister, err := ncc.retryPods.WatchWith(ctx, ncc.GetNetworkName(), ncc.podEvents.Register)
 		if err != nil {
 			return err

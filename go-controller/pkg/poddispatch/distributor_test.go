@@ -41,9 +41,10 @@ func TestPodUpdateReachesOnlyItsNetwork(t *testing.T) {
 	if err := wf.Start(); err != nil {
 		t.Fatal(err)
 	}
-	distributor := New(wf, PrimaryNetwork(func(string) (string, error) {
-		return "network-0", nil
-	}))
+	distributor := New(wf, NetworkResolver{
+		PrimaryForNamespace: func(string) (string, error) { return "network-0", nil },
+		NetworkForNAD:       func(string) string { return "network-1" },
+	}.LivePodNetworks)
 	if err := distributor.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -105,14 +106,17 @@ func TestPodUpdateReachesOnlyItsNetwork(t *testing.T) {
 	}
 }
 
-func TestPrimaryNetworkLeavesCleanupAndUnknownMembershipToHandlers(t *testing.T) {
+func TestLivePodNetworksLeavesCleanupAndUnknownMembershipToHandlers(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "test"}}
 	terminal := pod.DeepCopy()
 	terminal.Status.Phase = corev1.PodSucceeded
 	attached := pod.DeepCopy()
 	attached.Annotations = map[string]string{nadapi.NetworkAttachmentAnnot: "other"}
-	route := PrimaryNetwork(func(string) (string, error) { return "primary", nil })
-	unknown := PrimaryNetwork(func(string) (string, error) { return "", fmt.Errorf("NAD still pending") })
+	route := NetworkResolver{
+		PrimaryForNamespace: func(string) (string, error) { return "primary", nil },
+		NetworkForNAD:       func(string) string { return "" },
+	}.LivePodNetworks
+	unknown := NetworkResolver{PrimaryForNamespace: func(string) (string, error) { return "", fmt.Errorf("NAD still pending") }}.LivePodNetworks
 	for _, tc := range []struct {
 		name  string
 		event Event
@@ -120,7 +124,7 @@ func TestPrimaryNetworkLeavesCleanupAndUnknownMembershipToHandlers(t *testing.T)
 	}{
 		{"delete", Event{Old: pod}, route},
 		{"terminal update", Event{Old: pod, New: terminal}, route},
-		{"attachment removed", Event{Old: attached, New: pod}, route},
+		{"attachment mapping unresolved", Event{Old: attached, New: pod}, route},
 		{"unresolved primary network", Event{New: pod}, unknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

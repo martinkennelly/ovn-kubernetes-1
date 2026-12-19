@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	nadapi "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -18,7 +17,6 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
-	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
 type Event struct {
@@ -171,26 +169,5 @@ func (r *registration) deliver(event Event) {
 		r.handler.OnAdd(event.New, false)
 	default:
 		r.handler.OnUpdate(event.Old, event.New)
-	}
-}
-
-// PrimaryNetwork routes ordinary pods that have no explicit attachments.
-// Cleanup, explicit attachments and unresolved membership use the existing
-// handlers because the current primary network may not describe all owners.
-func PrimaryNetwork(resolve func(namespace string) (string, error)) Recipients {
-	return func(event Event) sets.Set[string] {
-		pod := event.New
-		if pod == nil || util.PodCompleted(pod) || pod.DeletionTimestamp != nil ||
-			pod.Annotations[nadapi.NetworkAttachmentAnnot] != "" {
-			return nil
-		}
-		if event.Old != nil && event.Old.Annotations[nadapi.NetworkAttachmentAnnot] != "" {
-			return nil
-		}
-		name, err := resolve(pod.Namespace)
-		if err != nil || name == "" {
-			return nil
-		}
-		return sets.New(name)
 	}
 }

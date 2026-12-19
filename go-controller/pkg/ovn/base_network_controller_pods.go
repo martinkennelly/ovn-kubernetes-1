@@ -744,7 +744,7 @@ func (bnc *BaseNetworkController) WatchPods() error {
 		return nil
 	}
 
-	if bnc.IsPrimaryNetwork() && bnc.PodEvents != nil {
+	if !bnc.IsDefault() && bnc.PodEvents != nil {
 		unregister, err := bnc.retryPods.WatchWith(context.Background(), bnc.GetNetworkName(), bnc.PodEvents.Register)
 		if err != nil {
 			return err
