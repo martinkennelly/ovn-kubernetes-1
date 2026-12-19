@@ -53,15 +53,7 @@ func newUserDefinedNetworkClusterManager(
 		recorder:       recorder,
 		nodeReconciler: nodeReconciler,
 	}
-	if util.IsNetworkSegmentationSupportEnabled() {
-		sncm.podEvents = poddispatch.New(wf, poddispatch.PrimaryNetwork(func(namespace string) (string, error) {
-			network, err := networkManager.GetActiveNetworkForNamespace(namespace)
-			if err != nil || network == nil {
-				return "", err
-			}
-			return network.GetNetworkName(), nil
-		}))
-	}
+	sncm.podEvents = poddispatch.New(wf, podRecipients(networkManager))
 	return sncm, nil
 }
 

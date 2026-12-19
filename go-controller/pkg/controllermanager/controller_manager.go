@@ -465,8 +465,8 @@ func (cm *ControllerManager) Start(ctx context.Context) error {
 				return fmt.Errorf("failed to start UDN node topology controller: %v", err)
 			}
 		}
-		if util.IsNetworkSegmentationSupportEnabled() {
-			if err := cm.watchPrimaryNetworkPods(); err != nil {
+		if config.OVNKubernetesFeature.EnableMultiNetwork {
+			if err := cm.watchUserDefinedNetworkPods(); err != nil {
 				return fmt.Errorf("watching pods for OVN network controllers: %w", err)
 			}
 		}
@@ -490,15 +490,8 @@ func (cm *ControllerManager) Start(ctx context.Context) error {
 	return nil
 }
 
-func (cm *ControllerManager) watchPrimaryNetworkPods() error {
-	nm := cm.networkManager.Interface()
-	recipients := poddispatch.PrimaryNetwork(func(namespace string) (string, error) {
-		nad, err := nm.GetPrimaryNADForNamespace(namespace)
-		if err != nil || nad == ovntypes.DefaultNetworkName {
-			return nad, err
-		}
-		return nm.GetNetworkNameForNADKey(nad), nil
-	})
+func (cm *ControllerManager) watchUserDefinedNetworkPods() error {
+	recipients := ovn.PodEventRecipients(cm.watchFactory, cm.networkManager.Interface(), cm.portCache)
 	cm.podEvents = poddispatch.New(cm.watchFactory, recipients)
 	return cm.podEvents.Start()
 }
