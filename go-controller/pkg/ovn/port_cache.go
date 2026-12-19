@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -109,6 +110,17 @@ func (c *PortCache) getAll(pod *corev1.Pod) (map[string]*lpInfo, error) {
 		return lpInfoMap, nil
 	}
 	return nil, fmt.Errorf("logical port cache for pod %s not found", podName)
+}
+
+// insertAppliedNetworks adds the controllers that own cached ports for the pod.
+func (c *PortCache) insertAppliedNetworks(pod *corev1.Pod, networks sets.Set[string]) {
+	c.RLock()
+	defer c.RUnlock()
+	for _, port := range c.cache[pod.Namespace+"/"+pod.Name] {
+		if port.appliedNetworkName != "" {
+			networks.Insert(port.appliedNetworkName)
+		}
+	}
 }
 
 // Add inserts a pod's logical port into the cache.
