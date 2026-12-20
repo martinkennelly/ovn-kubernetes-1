@@ -87,6 +87,38 @@ func TestAggregateMigrationResumesWithFreshReloads(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 }
 
+func TestAggregateMigrationRemembersAnEmptyLegacyGroup(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	config.OVNKubernetesFeature.EnableEVPN = false
+	tt.useTypedPeeringTemplate()
+	ctx, c := t.Context(), tt.c
+	ras := tt.fakeClientset.RouteAdvertisementsClient.K8sV1().RouteAdvertisements()
+	g.Expect(ras.Delete(ctx, "ra", metav1.DeleteOptions{})).To(gomega.Succeed())
+	g.Eventually(func() bool {
+		_, err := c.raLister.Get("ra")
+		return apierrors.IsNotFound(err)
+	}).Should(gomega.BeTrue())
+
+	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+	ns := config.Kubernetes.OVNConfigNamespace
+	_, err := c.kubeClient.CoreV1().ConfigMaps(ns).Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: migrationName},
+		Data:       map[string]string{migrationPhaseKey: migrationDone, "group-" + key.group(): migrationLegacyGroup},
+	}, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+
+	ra := (&testRA{Name: "ra", AdvertisePods: true, SelectsDefault: true}).RouteAdvertisements()
+	_, err = ras.Create(ctx, ra, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Eventually(func() error { _, err := c.raLister.Get(ra.Name); return err }).Should(gomega.Succeed())
+	g.Expect(c.reconcile(ctx, ra.Name)).To(gomega.Succeed())
+	g.Expect(tt.generatedConfigs(ra.Name)).To(gomega.HaveLen(1))
+	tt.expectRAStatus(true, false)
+}
+
 func (tt *frrReconcileTest) prepareFrozenMigration(revision *string) {
 	tt.t.Helper()
 	ctx, c, g := tt.t.Context(), tt.c, tt.g
