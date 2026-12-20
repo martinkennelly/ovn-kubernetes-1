@@ -168,6 +168,51 @@ func TestAggregateReconcilePublishesBeforeAcknowledgingRA(t *testing.T) {
 	g.Expect(tt.generatedConfigs("ra")).To(gomega.BeEmpty())
 }
 
+func TestAggregateRetriesARejectedFragmentAfterWithdrawal(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	c := tt.c
+	c.aggregate = c.newAggregateController()
+	c.aggregate.ready.Store(true)
+	client := tt.fakeClientset.FRRClient.(*frrfake.Clientset)
+	client.PrependReactor("create", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		create := action.(clienttesting.CreateActionImpl)
+		return len(create.GetCreateOptions().DryRun) != 0, create.GetObject(), nil
+	})
+	client.PrependReactor("update", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		update := action.(clienttesting.UpdateActionImpl)
+		return len(update.GetUpdateOptions().DryRun) != 0, update.GetObject(), nil
+	})
+
+	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+	first, next := fragmentOwner{name: "ra-a", uid: "a"}, fragmentOwner{name: "ra-b", uid: "b"}
+	set := func(owner fragmentOwner, asn uint32, prefix string) {
+		t.Helper()
+		config := &frrtypes.FRRConfiguration{Spec: frrtypes.FRRConfigurationSpec{
+			BGP: frrtypes.BGPConfig{Routers: []frrtypes.Router{{ASN: asn, Prefixes: []string{prefix}}}},
+		}}
+		c.aggregate.store.replace(owner, map[aggregateKey]*frrtypes.FRRConfiguration{key: config})
+		g.Expect(c.reconcileAggregate(t.Context(), key.String())).To(gomega.Succeed())
+	}
+	set(first, 64512, "10.0.0.0/24")
+	set(next, 64513, "10.0.1.0/24")
+	ready, failures := c.aggregate.store.outcome(next.name)
+	g.Expect(ready).To(gomega.BeTrue())
+	g.Expect(failures).To(gomega.ConsistOf(gomega.MatchError(gomega.ContainSubstring("incompatible BGP router settings"))))
+	shards, err := c.readAggregateShards(t.Context(), key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(shards[0].Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"10.0.0.0/24"}))
+
+	c.aggregate.store.replace(first, nil)
+	g.Expect(c.reconcileAggregate(t.Context(), key.String())).To(gomega.Succeed())
+	ready, failures = c.aggregate.store.outcome(next.name)
+	g.Expect(ready).To(gomega.BeTrue())
+	g.Expect(failures).To(gomega.BeEmpty())
+	shards, err = c.readAggregateShards(t.Context(), key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(shards[0].Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"10.0.1.0/24"}))
+}
+
 func (tt *frrReconcileTest) useTypedPeeringTemplate() {
 	tt.t.Helper()
 	ctx := tt.t.Context()

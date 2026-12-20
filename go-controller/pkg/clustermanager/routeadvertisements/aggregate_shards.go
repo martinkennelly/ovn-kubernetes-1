@@ -105,6 +105,10 @@ func appendShardFragment(
 		}
 		inputs = append(inputs, shard.fragments)
 	}
+	return buildAggregateShard(desired, number, inputs)
+}
+
+func buildAggregateShard(desired *frrtypes.FRRConfiguration, number int, inputs []*frrtypes.FRRConfiguration) (*aggregateShard, error) {
 	spec, err := mergeFRRFragments(inputs)
 	if err != nil {
 		return nil, err
@@ -144,21 +148,44 @@ func shardFRRConfiguration(
 	}
 
 	var pending []*frrtypes.FRRConfiguration
+	preferred := make(map[int][]*frrtypes.FRRConfiguration, len(published))
 	for _, fragment := range fragments {
 		routes := shardRoutes(fragment)
 		position := slices.IndexFunc(numbers, func(number int) bool {
 			return previousRoutes[number].IsSuperset(routes)
 		})
-		if position >= 0 {
-			fits, err := try(numbers[position], fragment)
+		if position < 0 {
+			pending = append(pending, fragment)
+			continue
+		}
+		number := numbers[position]
+		preferred[number] = append(preferred[number], fragment)
+	}
+	for _, number := range numbers {
+		inputs := preferred[number]
+		if len(inputs) == 0 {
+			continue
+		}
+		// Most publications keep almost every fragment in its previous shard.
+		// Merge and size that set once. If the new representation no longer
+		// fits, keep as many old placements as the budget allows.
+		built, err := buildAggregateShard(desired, number, inputs)
+		if err != nil {
+			return nil, err
+		}
+		if built != nil {
+			slots[number] = built
+			continue
+		}
+		for _, fragment := range inputs {
+			fits, err := try(number, fragment)
 			if err != nil {
 				return nil, err
 			}
-			if fits {
-				continue
+			if !fits {
+				pending = append(pending, fragment)
 			}
 		}
-		pending = append(pending, fragment)
 	}
 	for _, fragment := range pending {
 		placed := false
