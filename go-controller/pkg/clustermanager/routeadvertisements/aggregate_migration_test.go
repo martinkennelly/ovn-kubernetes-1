@@ -22,6 +22,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	restfake "k8s.io/client-go/rest/fake"
 	clienttesting "k8s.io/client-go/testing"
@@ -85,6 +86,24 @@ func TestAggregateMigrationResumesWithFreshReloads(t *testing.T) {
 	g.Expect(state.Data[migrationPhaseKey]).To(gomega.Equal(migrationDone))
 	_, err = c.kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, migrationName, metav1.GetOptions{})
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+}
+
+func TestAggregateMigrationStartIgnoresForbiddenState(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	config.OVNKubernetesFeature.EnableFRRConfigurationAggregation = false
+	tt.c.aggregate = nil
+	tt.c.kubeClient.(*kubefake.Clientset).PrependReactor("get", "configmaps", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		get := action.(clienttesting.GetAction)
+		if get.GetName() != migrationName {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), get.GetName(), errors.New("ConfigMap access denied"))
+	})
+
+	g.Expect(tt.c.Start()).To(gomega.Succeed())
+	defer tt.c.Stop()
+	g.Expect(tt.c.aggregate).To(gomega.BeNil())
 }
 
 func TestAggregateMigrationRemembersAnEmptyLegacyGroup(t *testing.T) {

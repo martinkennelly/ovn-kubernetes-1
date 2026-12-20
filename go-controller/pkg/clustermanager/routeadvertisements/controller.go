@@ -308,7 +308,7 @@ func (c *Controller) Start() error {
 		if err != nil && !apierrors.IsForbidden(err) {
 			return fmt.Errorf("read FRR aggregation mode: %w", err)
 		}
-		if state != nil {
+		if err == nil && state != nil {
 			c.aggregate = c.newAggregateController()
 		}
 	}
