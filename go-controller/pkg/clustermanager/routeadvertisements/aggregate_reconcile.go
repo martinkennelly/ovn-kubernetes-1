@@ -18,6 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	ratypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1"
@@ -165,6 +166,7 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		}
 	}
 	store := newAggregateStore()
+	legacyRAs := sets.New[string]()
 	for _, ra := range ras {
 		result := c.generateFRRConfigurations(ctx, ra)
 		// An existing aggregate cannot be replaced from an incomplete read.
@@ -177,12 +179,14 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		}
 		if supported {
 			store.replace(ownerForRA(ra.Name, ra), fragments)
+		} else {
+			legacyRAs.Insert(ra.Name)
 		}
 	}
 	for key := range published {
 		store.remember(key)
 	}
-	legacy, err := c.migrateLegacyGroups(ctx, state, current, store, inputs)
+	legacy, err := c.migrateLegacyGroups(ctx, state, current, store, legacyRAs, inputs)
 	if err != nil {
 		return err
 	}

@@ -101,17 +101,12 @@ func TestAggregateMigrationRemembersAnEmptyLegacyGroup(t *testing.T) {
 	}).Should(gomega.BeTrue())
 
 	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
-	ns := config.Kubernetes.OVNConfigNamespace
-	_, err := c.kubeClient.CoreV1().ConfigMaps(ns).Create(ctx, &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: migrationName},
-		Data:       map[string]string{migrationPhaseKey: migrationDone, "group-" + key.group(): migrationLegacyGroup},
-	}, metav1.CreateOptions{})
-	g.Expect(err).NotTo(gomega.HaveOccurred())
+	tt.setMigrationState(map[string]string{migrationPhaseKey: migrationDone, "group-" + key.group(): migrationLegacyGroup})
 	c.aggregate = c.newAggregateController()
 	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
 
 	ra := (&testRA{Name: "ra", AdvertisePods: true, SelectsDefault: true}).RouteAdvertisements()
-	_, err = ras.Create(ctx, ra, metav1.CreateOptions{})
+	_, err := ras.Create(ctx, ra, metav1.CreateOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Eventually(func() error { _, err := c.raLister.Get(ra.Name); return err }).Should(gomega.Succeed())
 	g.Expect(c.reconcile(ctx, ra.Name)).To(gomega.Succeed())
@@ -119,16 +114,59 @@ func TestAggregateMigrationRemembersAnEmptyLegacyGroup(t *testing.T) {
 	tt.expectRAStatus(true, false)
 }
 
+func TestAggregateMigrationRestartsWithASeparateLegacyOwner(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	config.OVNKubernetesFeature.EnableEVPN = false
+	tt.useTypedPeeringTemplate()
+	tt.setMigrationState(map[string]string{migrationPhaseKey: migrationDone})
+	tt.allowFRRCreateDryRun()
+	ctx, c := t.Context(), tt.c
+	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+
+	legacy := (&testRA{Name: "legacy", AdvertisePods: true, AdvertiseEgressIPs: true, SelectsDefault: true}).RouteAdvertisements()
+	_, err := tt.fakeClientset.RouteAdvertisementsClient.K8sV1().RouteAdvertisements().Create(ctx, legacy, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Eventually(func() error { _, err := c.raLister.Get(legacy.Name); return err }).Should(gomega.Succeed())
+	g.Expect(c.reconcile(ctx, legacy.Name)).To(gomega.Succeed())
+	g.Expect(tt.generatedConfigs(legacy.Name)).To(gomega.HaveLen(1))
+
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+	shards, err := c.readAggregateShards(ctx, key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(shards).To(gomega.HaveLen(1))
+	g.Expect(tt.generatedConfigs(legacy.Name)).To(gomega.HaveLen(1))
+}
+
+func (tt *frrReconcileTest) setMigrationState(data map[string]string) {
+	tt.t.Helper()
+	ns := config.Kubernetes.OVNConfigNamespace
+	_, err := tt.c.kubeClient.CoreV1().ConfigMaps(ns).Create(tt.t.Context(), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: migrationName},
+		Data:       data,
+	}, metav1.CreateOptions{})
+	tt.g.Expect(err).NotTo(gomega.HaveOccurred())
+}
+
+func (tt *frrReconcileTest) allowFRRCreateDryRun() {
+	tt.t.Helper()
+	tt.c.frrClient.(*frrfake.Clientset).PrependReactor("create", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		create := action.(clienttesting.CreateActionImpl)
+		return len(create.GetCreateOptions().DryRun) != 0, create.GetObject(), nil
+	})
+}
+
 func (tt *frrReconcileTest) prepareFrozenMigration(revision *string) {
 	tt.t.Helper()
 	ctx, c, g := tt.t.Context(), tt.c, tt.g
 	ns := config.Kubernetes.OVNConfigNamespace
-	_, err := c.kubeClient.CoreV1().ConfigMaps(ns).Create(ctx, &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: migrationName},
-		Data:       map[string]string{migrationPhaseKey: migrationFrozen, "probeRA": "ra"},
-	}, metav1.CreateOptions{})
-	g.Expect(err).NotTo(gomega.HaveOccurred())
-	_, err = c.kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{
+	tt.setMigrationState(map[string]string{migrationPhaseKey: migrationFrozen, "probeRA": "ra"})
+	_, err := c.kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: migrationName},
 		Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
 			PolicyName: migrationName, ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny},
@@ -145,10 +183,7 @@ func (tt *frrReconcileTest) prepareFrozenMigration(revision *string) {
 		return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), obj.GetName(), errors.New(migrationDenied))
 	}
 	frr := c.frrClient.(*frrfake.Clientset)
-	frr.PrependReactor("create", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		create := action.(clienttesting.CreateActionImpl)
-		return len(create.GetCreateOptions().DryRun) != 0, create.GetObject(), nil
-	})
+	tt.allowFRRCreateDryRun()
 	frr.PrependReactor("update", "frrconfigurations", denyDryRun)
 	tt.fakeClientset.RouteAdvertisementsClient.(Fake).PrependReactor("update", "routeadvertisements", denyDryRun)
 	c.frrClient = migrationFRRClient{frr, &restfake.RESTClient{
