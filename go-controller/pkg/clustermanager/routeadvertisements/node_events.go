@@ -29,6 +29,7 @@ import (
 // regenerate every RA.
 func (c *Controller) nodeNeedsUpdate(oldObj, newObj *corev1.Node) bool {
 	if oldObj == nil || newObj == nil {
+		c.aggregateInputs.Add(1)
 		return true
 	}
 	labelsChanged := !reflect.DeepEqual(oldObj.Labels, newObj.Labels)
@@ -37,6 +38,7 @@ func (c *Controller) nodeNeedsUpdate(oldObj, newObj *corev1.Node) bool {
 	if !labelsChanged && !fieldsChanged && !vtepsChanged {
 		return false
 	}
+	c.aggregateInputs.Add(1)
 	if vtepsChanged || config.OVNKubernetesFeature.EnableEVPN {
 		return true
 	}
