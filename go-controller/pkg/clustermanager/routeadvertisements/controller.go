@@ -915,15 +915,15 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 	if err != nil {
 		return frrGenerationResult{err: err}
 	}
-	if len(frrConfigs) == 0 {
-		return frrGenerationResult{err: fmt.Errorf("%w: no FRRConfigurations selected", errPending)}
-	}
 	// Drop generated configurations before sorting. With an empty or broad
 	// selector they can vastly outnumber the user-provided sources, and only
 	// the sources need to be ordered below.
 	frrConfigs = slices.DeleteFunc(frrConfigs, func(frrConfig *frrtypes.FRRConfiguration) bool {
 		return strings.HasPrefix(frrConfig.Name, generateName)
 	})
+	if len(frrConfigs) == 0 {
+		return frrGenerationResult{err: fmt.Errorf("%w: no FRRConfigurations selected", errPending)}
+	}
 	// ordered, so that processing and error messages are deterministic across
 	// reconciles regardless of lister iteration order
 	slices.SortFunc(frrConfigs, func(a, b *frrtypes.FRRConfiguration) int {
