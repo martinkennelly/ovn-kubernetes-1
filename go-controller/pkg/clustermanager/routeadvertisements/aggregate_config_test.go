@@ -174,15 +174,7 @@ func TestAggregateRetriesARejectedFragmentAfterWithdrawal(t *testing.T) {
 	c := tt.c
 	c.aggregate = c.newAggregateController()
 	c.aggregate.ready.Store(true)
-	client := tt.fakeClientset.FRRClient.(*frrfake.Clientset)
-	client.PrependReactor("create", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		create := action.(clienttesting.CreateActionImpl)
-		return len(create.GetCreateOptions().DryRun) != 0, create.GetObject(), nil
-	})
-	client.PrependReactor("update", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		update := action.(clienttesting.UpdateActionImpl)
-		return len(update.GetUpdateOptions().DryRun) != 0, update.GetObject(), nil
-	})
+	tt.allowFRRDryRunWrites()
 
 	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
 	first, next := fragmentOwner{name: "ra-a", uid: "a"}, fragmentOwner{name: "ra-b", uid: "b"}
