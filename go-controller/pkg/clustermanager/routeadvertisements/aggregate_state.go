@@ -14,6 +14,7 @@ import (
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 type aggregateKey struct {
@@ -63,7 +64,7 @@ type aggregateStore struct {
 	byRA     map[string]advertisementFragments
 	byKey    map[aggregateKey]*aggregateGroup
 	waiting  map[string]map[aggregateKey]uint64
-	legacy   map[aggregateKey]bool
+	legacy   sets.Set[string]
 	runtime  map[string]string
 }
 
@@ -155,9 +156,12 @@ func (s *aggregateStore) markChanged(name string, key aggregateKey, group *aggre
 }
 
 // excludeLegacy runs during startup, before the store is shared.
-func (s *aggregateStore) excludeLegacy(keys map[aggregateKey]bool) {
-	s.legacy = keys
-	for key := range keys {
+func (s *aggregateStore) excludeLegacy(groups sets.Set[string]) {
+	s.legacy = groups
+	for key := range s.byKey {
+		if !s.legacy.Has(key.group()) {
+			continue
+		}
 		delete(s.byKey, key)
 		for name, entry := range s.byRA {
 			delete(entry.fragments, key)
