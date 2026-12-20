@@ -200,6 +200,7 @@ func (c *Controller) migrateLegacyGroups(
 	state *corev1.ConfigMap,
 	current []*frrtypes.FRRConfiguration,
 	store *aggregateStore,
+	legacyRAs sets.Set[string],
 	inputs uint64,
 ) (sets.Set[string], error) {
 	legacy := make(map[aggregateKey][]*frrtypes.FRRConfiguration)
@@ -224,7 +225,11 @@ func (c *Controller) migrateLegacyGroups(
 			if keepLegacy.Has(key.group()) {
 				continue
 			}
-			if len(legacy[key]) > 0 {
+			// Advertisements that use the legacy publisher can coexist with a
+			// migrated group. Only legacy outputs of other owners need fencing.
+			if slices.ContainsFunc(legacy[key], func(cfg *frrtypes.FRRConfiguration) bool {
+				return !legacyRAs.Has(cfg.Labels[types.OvnRouteAdvertisementsKey])
+			}) {
 				return nil, fmt.Errorf("legacy FRRConfigurations for %s require a verified migration fence", key.String())
 			}
 		}
