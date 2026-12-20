@@ -562,27 +562,28 @@ type OVNKubernetesFeatureConfig struct {
 	// EgressIP feature is enabled
 	EnableEgressIP bool `gcfg:"enable-egress-ip"`
 	// EgressIP node reachability total timeout in seconds
-	EgressIPReachabiltyTotalTimeout int  `gcfg:"egressip-reachability-total-timeout"`
-	EnableEgressFirewall            bool `gcfg:"enable-egress-firewall"`
-	EnableEgressQoS                 bool `gcfg:"enable-egress-qos"`
-	EnableEgressService             bool `gcfg:"enable-egress-service"`
-	EgressIPNodeHealthCheckPort     int  `gcfg:"egressip-node-healthcheck-port"`
-	EnableMultiNetwork              bool `gcfg:"enable-multi-network"`
-	EnableNetworkSegmentation       bool `gcfg:"enable-network-segmentation"`
-	EnableNetworkConnect            bool `gcfg:"enable-network-connect"`
-	EnableUplink                    bool `gcfg:"enable-uplink"`
-	EnablePreconfiguredUDNAddresses bool `gcfg:"enable-preconfigured-udn-addresses"`
-	EnableRouteAdvertisements       bool `gcfg:"enable-route-advertisements"`
-	EnableEVPN                      bool `gcfg:"enable-evpn"`
-	EnableMultiNetworkPolicy        bool `gcfg:"enable-multi-networkpolicy"`
-	EnableStatelessNetPol           bool `gcfg:"enable-stateless-netpol"`
-	EnableMultiExternalGateway      bool `gcfg:"enable-multi-external-gateway"`
-	EnablePersistentIPs             bool `gcfg:"enable-persistent-ips"`
-	EnableDNSNameResolver           bool `gcfg:"enable-dns-name-resolver"`
-	EnableServiceTemplateSupport    bool `gcfg:"enable-svc-template-support"`
-	EnableObservability             bool `gcfg:"enable-observability"`
-	EnableNetworkQoS                bool `gcfg:"enable-network-qos"`
-	AllowICMPNetworkPolicy          bool `gcfg:"allow-icmp-network-policy"`
+	EgressIPReachabiltyTotalTimeout   int  `gcfg:"egressip-reachability-total-timeout"`
+	EnableEgressFirewall              bool `gcfg:"enable-egress-firewall"`
+	EnableEgressQoS                   bool `gcfg:"enable-egress-qos"`
+	EnableEgressService               bool `gcfg:"enable-egress-service"`
+	EgressIPNodeHealthCheckPort       int  `gcfg:"egressip-node-healthcheck-port"`
+	EnableMultiNetwork                bool `gcfg:"enable-multi-network"`
+	EnableNetworkSegmentation         bool `gcfg:"enable-network-segmentation"`
+	EnableNetworkConnect              bool `gcfg:"enable-network-connect"`
+	EnableUplink                      bool `gcfg:"enable-uplink"`
+	EnablePreconfiguredUDNAddresses   bool `gcfg:"enable-preconfigured-udn-addresses"`
+	EnableRouteAdvertisements         bool `gcfg:"enable-route-advertisements"`
+	EnableFRRConfigurationAggregation bool `gcfg:"enable-frr-configuration-aggregation"`
+	EnableEVPN                        bool `gcfg:"enable-evpn"`
+	EnableMultiNetworkPolicy          bool `gcfg:"enable-multi-networkpolicy"`
+	EnableStatelessNetPol             bool `gcfg:"enable-stateless-netpol"`
+	EnableMultiExternalGateway        bool `gcfg:"enable-multi-external-gateway"`
+	EnablePersistentIPs               bool `gcfg:"enable-persistent-ips"`
+	EnableDNSNameResolver             bool `gcfg:"enable-dns-name-resolver"`
+	EnableServiceTemplateSupport      bool `gcfg:"enable-svc-template-support"`
+	EnableObservability               bool `gcfg:"enable-observability"`
+	EnableNetworkQoS                  bool `gcfg:"enable-network-qos"`
+	AllowICMPNetworkPolicy            bool `gcfg:"allow-icmp-network-policy"`
 	// DisableKubevirtLiveMigration turns off KubeVirt live migration on all
 	// networks. A migration is recognized from pod annotations and labels, so
 	// anyone who can create pods in a namespace can claim to be the migration
@@ -1370,6 +1371,12 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "Use route advertisements feature with ovn-kubernetes.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnableRouteAdvertisements,
 		Value:       OVNKubernetesFeature.EnableRouteAdvertisements,
+	},
+	&cli.BoolFlag{
+		Name:        "enable-frr-configuration-aggregation",
+		Usage:       "Publish compatible OVN route advertisements in shared FRRConfiguration shards.",
+		Destination: &cliConfig.OVNKubernetesFeature.EnableFRRConfigurationAggregation,
+		Value:       OVNKubernetesFeature.EnableFRRConfigurationAggregation,
 	},
 	&cli.BoolFlag{
 		Name:        "enable-evpn",
@@ -2452,6 +2459,9 @@ func buildOVNKubernetesFeatureConfig(cli, file *config) error {
 	if OVNKubernetesFeature.AdvertisedUDNIsolationMode != AdvertisedUDNIsolationModeStrict && OVNKubernetesFeature.AdvertisedUDNIsolationMode != AdvertisedUDNIsolationModeLoose {
 		return fmt.Errorf("invalid advertised-udn-isolation-mode %q: expect one of %s or %s",
 			OVNKubernetesFeature.AdvertisedUDNIsolationMode, AdvertisedUDNIsolationModeStrict, AdvertisedUDNIsolationModeLoose)
+	}
+	if OVNKubernetesFeature.EnableFRRConfigurationAggregation && !OVNKubernetesFeature.EnableRouteAdvertisements {
+		return fmt.Errorf("FRRConfiguration aggregation requires route advertisements")
 	}
 	if OVNKubernetesFeature.EnableEVPN && !OVNKubernetesFeature.EnableRouteAdvertisements {
 		return fmt.Errorf("invalid feature configuration: EVPN requires route advertisements but route advertisements are disabled")
