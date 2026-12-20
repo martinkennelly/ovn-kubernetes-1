@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -148,7 +149,10 @@ func NewNodeController(wf *factory.WatchFactory, networkManager networkmanager.I
 // nodeNeedsReconcile decides whether a node event is queued on the shared queue. Events of this
 // process's own node skip it: they are queued for every registered network directly on the local
 // queue, so they do not wait behind the remote nodes queued on the shared queue first.
-func (c *NodeController) nodeNeedsReconcile(_, newNode *corev1.Node) bool {
+func (c *NodeController) nodeNeedsReconcile(oldNode, newNode *corev1.Node) bool {
+	if oldNode != nil && nodeHeartbeatOnlyUpdate(oldNode, newNode) {
+		return false
+	}
 	if c.localNodeController == nil || newNode.Name != c.nodeName {
 		return true
 	}
@@ -156,6 +160,36 @@ func (c *NodeController) nodeNeedsReconcile(_, newNode *corev1.Node) bool {
 		c.ReconcileNetwork(newNode.Name, netName)
 	}
 	return false
+}
+
+// nodeHeartbeatOnlyUpdate reports whether only condition heartbeat timestamps changed.
+// An update with any other change still queues reconciliation.
+func nodeHeartbeatOnlyUpdate(oldNode, newNode *corev1.Node) bool {
+	oldConditions, newConditions := oldNode.Status.Conditions, newNode.Status.Conditions
+	if len(oldConditions) != len(newConditions) {
+		return false
+	}
+
+	heartbeatChanged := false
+	for i, oldCondition := range oldConditions {
+		newCondition := newConditions[i]
+		if !oldCondition.LastHeartbeatTime.Equal(&newCondition.LastHeartbeatTime) {
+			heartbeatChanged = true
+			oldCondition.LastHeartbeatTime = newCondition.LastHeartbeatTime
+		}
+		if !equality.Semantic.DeepEqual(oldCondition, newCondition) {
+			return false
+		}
+	}
+	if !heartbeatChanged {
+		return false
+	}
+
+	// Compare shallow copies so informer objects stay immutable.
+	oldCopy, newCopy := *oldNode, *newNode
+	oldCopy.ResourceVersion = newCopy.ResourceVersion
+	oldCopy.Status.Conditions, newCopy.Status.Conditions = nil, nil
+	return equality.Semantic.DeepEqual(oldCopy, newCopy)
 }
 
 // Start starts the node worker.
