@@ -17,6 +17,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -103,34 +104,49 @@ func planAggregateShards(
 		},
 		Spec: spec,
 	}
-	return shardFRRConfiguration(desired, existing)
+	return shardFRRConfiguration(desired, fragments, existing)
 }
 
-// aggregateWriteOrder adds a moved router to its destination before removing
-// it from its previous shard. Detect cycles before making the first API write.
+// Order updates so retained routing contributions always have a published
+// copy while they move. Obsolete shards are deleted after all updates.
 func aggregateWriteOrder(existing, desired map[int]*frrtypes.FRRConfiguration) ([]int, error) {
-	destinations := make(map[string]int)
-	for number, cfg := range desired {
-		for _, router := range cfg.Spec.BGP.Routers {
-			destinations[router.VRF] = number
+	remaining := make(map[shardRoute]int)
+	for _, cfg := range existing {
+		for route := range shardRoutes(cfg) {
+			remaining[route]++
 		}
+	}
+	retained := sets.New[shardRoute]()
+	type change struct {
+		add, remove sets.Set[shardRoute]
+	}
+	changes := make(map[int]change, len(desired))
+	for number, cfg := range desired {
+		before, after := shardRoutes(existing[number]), shardRoutes(cfg)
+		retained.Insert(after.UnsortedList()...)
+		changes[number] = change{add: after.Difference(before), remove: before.Difference(after)}
 	}
 	numbers := slices.Sorted(maps.Keys(desired))
 	var order []int
-	written := make(map[int]bool, len(numbers))
 	for len(numbers) > 0 {
 		index := slices.IndexFunc(numbers, func(number int) bool {
-			old := existing[number]
-			return old == nil || !slices.ContainsFunc(old.Spec.BGP.Routers, func(router frrtypes.Router) bool {
-				destination, retained := destinations[router.VRF]
-				return retained && destination != number && !written[destination]
-			})
+			for route := range changes[number].remove {
+				if retained.Has(route) && remaining[route] == 1 {
+					return false
+				}
+			}
+			return true
 		})
 		if index < 0 {
-			return nil, fmt.Errorf("%w: cannot move BGP routers between shards without withdrawing them first", errConfig)
+			return nil, fmt.Errorf("%w: cannot move BGP routes between shards without withdrawing them first", errConfig)
 		}
 		number := numbers[index]
-		written[number] = true
+		for route := range changes[number].remove {
+			remaining[route]--
+		}
+		for route := range changes[number].add {
+			remaining[route]++
+		}
 		order = append(order, number)
 		numbers = slices.Delete(numbers, index, index+1)
 	}

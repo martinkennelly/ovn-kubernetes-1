@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -79,6 +80,23 @@ func TestShardedFRRAggregateKeepsOtherVRFsOnWithdrawal(t *testing.T) {
 	if len(initial) != 11 || initial[0].Spec.Raw != raw {
 		t.Fatalf("expected 11 shards and the shared raw config in shard zero, got %d shards", len(initial))
 	}
+	for number, shard := range initial {
+		vrfs := sets.New[string]()
+		for _, router := range shard.Spec.BGP.Routers {
+			vrf := router.VRF
+			if vrf == "" {
+				vrf = "default"
+			}
+			vrfs.Insert(vrf)
+		}
+		for _, router := range shard.Spec.BGP.Routers {
+			for _, imported := range router.Imports {
+				if !vrfs.Has(imported.VRF) {
+					t.Fatalf("shard %d has an import of %s without a local router", number, imported.VRF)
+				}
+			}
+		}
+	}
 	store.replace(owner(0), nil)
 	shared := publish()
 	if !sameAggregateSpecs(initial, shared) {
@@ -96,8 +114,8 @@ func TestShardedFRRAggregateKeepsOtherVRFsOnWithdrawal(t *testing.T) {
 			changed++
 		}
 	}
-	if changed != 1 || len(withdrawn[0].Spec.BGP.Routers[0].Prefixes) != count-1 ||
-		withdrawn[0].Spec.BGP.Routers[1].VRF != "cudn-001" {
+	if changed != 1 || len(withdrawn[0].Spec.BGP.Routers[0].Prefixes) != len(initial[0].Spec.BGP.Routers[0].Prefixes)-1 ||
+		shardRoutes(withdrawn[0]).Has(shardRoute{kind: "router", vrf: "cudn-000"}) {
 		t.Fatalf("withdrawal affected %d shards or kept the withdrawn VRF or prefix", changed)
 	}
 }
