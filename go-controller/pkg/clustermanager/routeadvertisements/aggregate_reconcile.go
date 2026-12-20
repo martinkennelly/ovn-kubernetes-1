@@ -401,7 +401,7 @@ func (c *Controller) submitAggregate(
 	}
 	var legacyConfigs []*frrtypes.FRRConfiguration
 	for key, cfg := range fragments {
-		if store.legacy[key] {
+		if store.legacy.Has(key.group()) {
 			legacyConfigs = append(legacyConfigs, cfg)
 			delete(fragments, key)
 		}

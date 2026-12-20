@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -28,6 +29,7 @@ const (
 	migrationPhaseKey    = "phase"
 	migrationFrozen      = "frozen"
 	migrationDone        = "complete"
+	migrationGroupPrefix = "group-"
 	migrationLegacyGroup = "legacy"
 	migrationRetiring    = "retiring"
 	migrationRetired     = "retired"
@@ -199,7 +201,7 @@ func (c *Controller) migrateLegacyGroups(
 	current []*frrtypes.FRRConfiguration,
 	store *aggregateStore,
 	inputs uint64,
-) (map[aggregateKey]bool, error) {
+) (sets.Set[string], error) {
 	legacy := make(map[aggregateKey][]*frrtypes.FRRConfiguration)
 	for _, cfg := range current {
 		if key, owned := legacyAggregateKey(cfg); owned {
@@ -207,11 +209,19 @@ func (c *Controller) migrateLegacyGroups(
 		}
 	}
 
-	keepLegacy := make(map[aggregateKey]bool)
+	// Retain decisions for groups with no current advertisements or objects.
+	// A new advertisement can select such a group after this restart.
+	keepLegacy := sets.New[string]()
+	if state != nil {
+		for key, phase := range state.Data {
+			if group, ok := strings.CutPrefix(key, migrationGroupPrefix); ok && phase == migrationLegacyGroup {
+				keepLegacy.Insert(group)
+			}
+		}
+	}
 	if state == nil || state.Data[migrationPhaseKey] == migrationDone {
 		for _, key := range store.keys() {
-			if state != nil && state.Data["group-"+key.group()] == migrationLegacyGroup {
-				keepLegacy[key] = true
+			if keepLegacy.Has(key.group()) {
 				continue
 			}
 			if len(legacy[key]) > 0 {
@@ -234,10 +244,10 @@ func (c *Controller) migrateLegacyGroups(
 	slices.SortFunc(keys, func(a, b aggregateKey) int { return strings.Compare(a.String(), b.String()) })
 	var pending []error
 	for _, key := range keys {
-		phaseKey := "group-" + key.group()
+		group := key.group()
+		phaseKey := migrationGroupPrefix + group
 		phase := state.Data[phaseKey]
 		if phase == migrationLegacyGroup {
-			keepLegacy[key] = true
 			continue
 		}
 		if phase == migrationRetired || (len(legacy[key]) == 0 && phase != migrationRetiring) {
@@ -260,7 +270,7 @@ func (c *Controller) migrateLegacyGroups(
 				if err := c.writeMigrationState(ctx, state, phaseKey, migrationLegacyGroup); err != nil {
 					return nil, err
 				}
-				keepLegacy[key] = true
+				keepLegacy.Insert(group)
 				continue
 			}
 			if !equivalent || compareErr != nil {
@@ -282,7 +292,7 @@ func (c *Controller) migrateLegacyGroups(
 					if err := c.writeMigrationState(ctx, state, phaseKey, migrationLegacyGroup); err != nil {
 						return nil, err
 					}
-					keepLegacy[key] = true
+					keepLegacy.Insert(group)
 					continue
 				}
 				pending = append(pending, err)
@@ -296,7 +306,7 @@ func (c *Controller) migrateLegacyGroups(
 					if err := c.writeMigrationState(ctx, state, phaseKey, migrationLegacyGroup); err != nil {
 						return nil, err
 					}
-					keepLegacy[key] = true
+					keepLegacy.Insert(group)
 					continue
 				}
 				pending = append(pending, err)
