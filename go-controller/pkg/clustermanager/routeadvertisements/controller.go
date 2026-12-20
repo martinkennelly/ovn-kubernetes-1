@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	nadtypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -111,9 +113,10 @@ type Controller struct {
 	uplinkStateLister uplinklisters.UplinkStateLister
 	vtepLister        vteplisters.VTEPLister
 
-	frrClient frrclientset.Interface
-	nadClient nadclientset.Interface
-	raClient  raclientset.Interface
+	kubeClient kubernetes.Interface
+	frrClient  frrclientset.Interface
+	nadClient  nadclientset.Interface
+	raClient   raclientset.Interface
 
 	eipController         controllerutil.Controller
 	frrController         controllerutil.Controller
@@ -135,6 +138,8 @@ type Controller struct {
 	raNetworks     map[string]sets.Set[string]
 
 	pendingFRR, pendingNAD, pendingRA *pendingWrites
+	aggregate                         *aggregateController
+	aggregateInputs                   atomic.Uint64
 }
 
 // networkRefReconcilerFunc adapts a function to the
@@ -189,6 +194,7 @@ func NewController(
 		nodeLister:      wf.NodeCoreInformer().Lister(),
 		raLister:        wf.RouteAdvertisementsInformer().Lister(),
 		namespaceLister: wf.NamespaceInformer().Lister(),
+		kubeClient:      ovnClient.KubeClient,
 		frrClient:       ovnClient.FRRClient,
 		nadClient:       ovnClient.NetworkAttchDefClient,
 		raClient:        ovnClient.RouteAdvertisementsClient,
@@ -198,6 +204,9 @@ func NewController(
 	c.pendingFRR = newPendingWrites(wf.FRRConfigurationsInformer().Informer().GetStore())
 	c.pendingNAD = newPendingWrites(wf.NADInformer().Informer().GetStore())
 	c.pendingRA = newPendingWrites(wf.RouteAdvertisementsInformer().Informer().GetStore())
+	if config.OVNKubernetesFeature.EnableFRRConfigurationAggregation {
+		c.aggregate = c.newAggregateController()
+	}
 	if util.IsUplinkEnabled() {
 		c.uplinkStateLister = wf.UplinkStateInformer().Lister()
 	}
@@ -292,10 +301,22 @@ func NewController(
 
 func (c *Controller) Start() error {
 	defer klog.Infof("Cluster manager routeadvertisements started")
+	// The persisted opt-in survives a cluster-manager rollout after the
+	// benchmark or installer removes its transient activation settings.
+	if c.aggregate == nil {
+		state, err := c.migrationState(context.Background())
+		if err != nil && !apierrors.IsForbidden(err) {
+			return fmt.Errorf("read FRR aggregation mode: %w", err)
+		}
+		if state != nil {
+			c.aggregate = c.newAggregateController()
+		}
+	}
 	// reconcile when a network goes active or inactive on a node: some of
 	// these changes, like a network going active again during the deletion
 	// grace period, update no object we watch
 	c.networkRefReconcilerID = c.nm.RegisterNetworkRefReconciler(networkRefReconcilerFunc(func(_, networkName string) {
+		c.aggregateInputs.Add(1)
 		ras := c.getRAsForNetwork(networkName)
 		if len(ras) == 0 {
 			klog.V(5).Infof("No RouteAdvertisements select network %s, ignoring its activity change", networkName)
@@ -317,6 +338,13 @@ func (c *Controller) Start() error {
 	if config.OVNKubernetesFeature.EnableEgressIP {
 		controllers = append(controllers, c.eipController, c.nsController)
 	}
+	if c.aggregate != nil {
+		controllers = append(controllers, c.aggregate.queue)
+		return controllerutil.StartWithInitialSync(func() error {
+			c.aggregate.queue.Reconcile(aggregateBootstrap)
+			return nil
+		}, controllers...)
+	}
 	return controllerutil.Start(controllers...)
 }
 
@@ -334,11 +362,15 @@ func (c *Controller) Stop() {
 	if config.OVNKubernetesFeature.EnableEgressIP {
 		controllers = append(controllers, c.eipController, c.nsController)
 	}
+	if c.aggregate != nil {
+		controllers = append(controllers, c.aggregate.queue)
+	}
 	controllerutil.Stop(controllers...)
 	klog.Infof("Cluster manager routeadvertisements stopped")
 }
 
 func (c *Controller) ReconcileNetwork(_ string, old, new util.NetInfo) {
+	c.aggregateInputs.Add(1)
 	// This controller already listens on NAD events but there is two additional
 	// scenarios we need to cover for:
 	// - for newly created networks, we need to wait until network manager is
@@ -433,6 +465,9 @@ func (c *Controller) handleReconcileError(ctx context.Context, key string, error
 // The controller processes selected events of RouteAdvertisements,
 // FRRConfigurations, Nodes, EgressIPs, NADs and namespaces.
 func (c *Controller) reconcile(ctx context.Context, name string) error {
+	if c.aggregate != nil && !c.aggregate.ready.Load() {
+		return nil
+	}
 	// The cache must show this RA's own last writes before we compare it
 	// with the desired state again. Their events requeue the RA.
 	if c.pendingFRR.waiting(name) || c.pendingNAD.waiting(name) {
@@ -468,6 +503,10 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 
 	generated := c.generateFRRConfigurations(ctx, ra)
 	_, err = c.reconcileRouteAdvertisements(ctx, name, ra, &generated)
+	if errors.Is(err, errAggregateInProgress) {
+		result = reconcileResultPending
+		return nil
+	}
 	if err != nil {
 		result = reconcileResultError
 		return fmt.Errorf("failed to reconcile RouteAdvertisements %q: %w", name, err)
@@ -521,7 +560,7 @@ func (c *Controller) reconcileRouteAdvertisements(ctx context.Context, name stri
 	if len(result.nads) > 0 {
 		updates, nadErr = c.getNADUpdates(name, intent, result.nads)
 	}
-	hadFRRUpdates, frrErr := c.updateFRRConfigurations(ctx, name, result)
+	hadFRRUpdates, frrErr := c.submitAggregate(ctx, name, ra, result)
 	if frrErr != nil {
 		local, ok := frrErr.(*nodeGenerationError)
 		if !ok || len(result.nads) == 0 || result.vtepErr != nil || nadErr != nil {
@@ -2622,17 +2661,17 @@ func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvert
 		klog.Warningf("Reconciling RouteAdvertisements %q failed: %v", ra.Name, err)
 	}
 
-	applied, err := c.raClient.K8sV1().RouteAdvertisements().ApplyStatus(
-		ctx,
-		raapply.RouteAdvertisements(ra.Name).WithStatus(
-			raapply.RouteAdvertisementsStatus().WithStatus(status).WithConditions(
-				util.ConditionToApply(condition),
-				util.ConditionToApply(degraded),
-			),
+	update := raapply.RouteAdvertisements(ra.Name).WithStatus(
+		raapply.RouteAdvertisementsStatus().WithStatus(status).WithConditions(
+			util.ConditionToApply(condition),
+			util.ConditionToApply(degraded),
 		),
-		metav1.ApplyOptions{
-			FieldManager: fieldManager,
-		},
+	)
+	if c.aggregate != nil && ra.ResourceVersion != "" {
+		update.WithResourceVersion(ra.ResourceVersion)
+	}
+	applied, err := c.raClient.K8sV1().RouteAdvertisements().ApplyStatus(
+		ctx, update, metav1.ApplyOptions{FieldManager: fieldManager},
 	)
 	if err != nil {
 		return fmt.Errorf("failed to apply status for RouteAdvertisements %q: %w", ra.Name, err)
@@ -2807,6 +2846,25 @@ func raSelectionChanged(oldObj, newObj *ratypes.RouteAdvertisements) bool {
 }
 
 func (c *Controller) frrConfigurationNeedsUpdate(oldObj, newObj *frrtypes.FRRConfiguration) bool {
+	if c.aggregate != nil {
+		key, aggregate := aggregateKeyFromShard(newObj)
+		if !aggregate {
+			key, aggregate = aggregateKeyFromShard(oldObj)
+		}
+		if aggregate {
+			if newObj != nil {
+				_, _, own := c.aggregate.pending.observed(newObj)
+				if own {
+					return false
+				}
+			}
+			if c.aggregate.ready.Load() {
+				c.aggregate.store.invalidate(key)
+			}
+			c.aggregate.queue.Reconcile(key.String())
+			return false
+		}
+	}
 	generated := (oldObj != nil && strings.HasPrefix(oldObj.Name, generateName)) ||
 		(newObj != nil && strings.HasPrefix(newObj.Name, generateName))
 	// With EVPN, other RAs use generated prefixes to identify the VTEP owner.
@@ -2841,6 +2899,11 @@ func (c *Controller) frrConfigurationNeedsUpdate(oldObj, newObj *frrtypes.FRRCon
 }
 
 func (c *Controller) nadNeedsUpdate(oldObj, newObj *nadtypes.NetworkAttachmentDefinition) bool {
+	if oldObj == nil || newObj == nil || oldObj.Spec.Config != newObj.Spec.Config ||
+		!reflect.DeepEqual(oldObj.Labels, newObj.Labels) ||
+		oldObj.Annotations[types.OvnNetworkNameAnnotation] != newObj.Annotations[types.OvnNetworkNameAnnotation] {
+		c.aggregateInputs.Add(1)
+	}
 	var patchOwner string
 	if newObj != nil {
 		ra, held, own := c.pendingNAD.observed(newObj)
@@ -2946,6 +3009,21 @@ func (c *Controller) reconcileFRRConfiguration(_ context.Context, key string) er
 	// A configuration we deleted ourselves affects no other RA, unless EVPN
 	// RAs use its prefixes to identify the VTEP owner.
 	if frrConfig == nil {
+		if c.aggregate != nil {
+			_, _, own := c.aggregate.pending.deletionObserved(key)
+			if own {
+				return nil
+			}
+			if c.aggregate.ready.Load() {
+				for _, group := range c.aggregate.store.keys() {
+					if group.namespace == namespace && strings.HasPrefix(name, group.baseName()+"-") {
+						c.aggregate.store.invalidate(group)
+						c.aggregate.queue.Reconcile(group.String())
+						return nil
+					}
+				}
+			}
+		}
 		ra, held, own := c.pendingFRR.deletionObserved(key)
 		if held {
 			c.raController.Reconcile(ra)
@@ -2959,6 +3037,13 @@ func (c *Controller) reconcileFRRConfiguration(_ context.Context, key string) er
 	// before and RAs that match it now. Requeue all RAs so each recomputes its
 	// selection and removes obsolete generated objects as well as adding new ones.
 	c.raController.ReconcileAll()
+
+	if c.aggregate != nil && c.aggregate.ready.Load() {
+		for _, key := range c.aggregate.store.keys() {
+			c.aggregate.store.invalidate(key)
+			c.aggregate.queue.Reconcile(key.String())
+		}
+	}
 
 	// on startup, we might be syncing a FRRConfiguration generated by us for a
 	// RouteAdvertisements that does not exist, so make sure to reconcile it so
