@@ -88,6 +88,45 @@ func TestAggregateMigrationResumesWithFreshReloads(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 }
 
+func TestReadFRRNodeStatusRevisionFallback(t *testing.T) {
+	g := gomega.NewWithT(t)
+	response := func(body string) *restfake.RESTClient {
+		return &restfake.RESTClient{
+			GroupVersion:         frrtypes.GroupVersion,
+			NegotiatedSerializer: frrscheme.Codecs.WithoutConversion(),
+			Client: restfake.CreateHTTPClient(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		}
+	}
+	c := &Controller{frrClient: migrationFRRClient{
+		Interface: frrfake.NewSimpleClientset(),
+		status: response(`{"metadata":{"annotations":{"frrk8s.metallb.io/last-conversion-revision":"conversion",` +
+			`"frrk8s.metallb.io/last-reload-revision":"reload"}},` +
+			`"status":{"lastConversionResult":"success","lastReloadResult":"success"}}`),
+	}}
+
+	status, err := c.readFRRNodeStatus(t.Context(), "node")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(status.LastConversionRevision).To(gomega.Equal("conversion"))
+	g.Expect(status.LastReloadRevision).To(gomega.Equal("reload"))
+
+	c.frrClient = migrationFRRClient{
+		Interface: frrfake.NewSimpleClientset(),
+		status: response(`{"metadata":{"annotations":{"frrk8s.metallb.io/last-conversion-revision":"stale",` +
+			`"frrk8s.metallb.io/last-reload-revision":"stale"}},` +
+			`"status":{"lastConversionResult":"success","lastConversionRevision":"status",` +
+			`"lastReloadResult":"success","lastReloadRevision":"status"}}`),
+	}
+	status, err = c.readFRRNodeStatus(t.Context(), "node")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(status.LastConversionRevision).To(gomega.Equal("status"))
+	g.Expect(status.LastReloadRevision).To(gomega.Equal("status"))
+}
+
 func TestAggregateMigrationStartIgnoresForbiddenState(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")

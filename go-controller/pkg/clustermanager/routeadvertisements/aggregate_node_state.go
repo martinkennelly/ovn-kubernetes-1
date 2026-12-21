@@ -25,6 +25,11 @@ type frrInputStatus struct {
 	LastReloadRevision     string `json:"lastReloadRevision"`
 }
 
+const (
+	conversionRevisionAnnotation = "frrk8s.metallb.io/last-conversion-revision"
+	reloadRevisionAnnotation     = "frrk8s.metallb.io/last-reload-revision"
+)
+
 // matchingFRRRevision uses the same input identity as the FRR-K8s daemon.
 func matchingFRRRevision(node *corev1.Node, configs []*frrtypes.FRRConfiguration) (string, error) {
 	var versions []string
@@ -48,14 +53,27 @@ func matchingFRRRevision(node *corev1.Node, configs []*frrtypes.FRRConfiguration
 
 func (c *Controller) readFRRNodeStatus(ctx context.Context, node string) (frrInputStatus, error) {
 	var state struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
 		Status frrInputStatus `json:"status"`
 	}
 	data, err := c.frrClient.ApiV1beta1().RESTClient().Get().Resource("frrnodestates").Name(node).DoRaw(ctx)
 	if err != nil {
 		return state.Status, err
 	}
-	err = json.Unmarshal(data, &state)
-	return state.Status, err
+	if err := json.Unmarshal(data, &state); err != nil {
+		return state.Status, err
+	}
+	// FRR-K8s mirrors the revisions into annotations when an older CRD prunes
+	// the status fields.
+	if state.Status.LastConversionRevision == "" {
+		state.Status.LastConversionRevision = state.Metadata.Annotations[conversionRevisionAnnotation]
+	}
+	if state.Status.LastReloadRevision == "" {
+		state.Status.LastReloadRevision = state.Metadata.Annotations[reloadRevisionAnnotation]
+	}
+	return state.Status, nil
 }
 
 func (status frrInputStatus) failure(revision string) string {
