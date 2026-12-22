@@ -229,6 +229,70 @@ func (tn testNode) Node() *corev1.Node {
 	}
 }
 
+// TestUpdateFRRConfigurationsWriteFailure verifies that duplicates remain
+// until the desired update succeeds on retry.
+func TestUpdateFRRConfigurationsWriteFailure(t *testing.T) {
+	g := gomega.NewWithT(t)
+	existing := generatedFRRConfig("existing", "node", true)
+	duplicate := generatedFRRConfig("duplicate", "node", true)
+	tt := newFRRReconcileTest(t, g, "eth0", existing, duplicate)
+	client := tt.fakeClientset.FRRClient.(*frrfake.Clientset)
+	updateErr := errors.New("update failed")
+	reject := true
+	client.PrependReactor("update", "frrconfigurations", func(ctesting.Action) (bool, runtime.Object, error) {
+		if reject {
+			return true, nil, updateErr
+		}
+		return false, nil, nil
+	})
+
+	desired := generatedFRRConfig("desired", "node", true).FRRConfiguration()
+	desired.Spec.BGP.Routers[0].ASN = 2
+	result := frrGenerationResult{frrConfigs: []*frrapi.FRRConfiguration{desired}}
+	client.ClearActions()
+	changed, err := tt.c.updateFRRConfigurations(context.Background(), "ra", &result)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "update failures are recorded in the result rather than returned")
+	g.Expect(changed).To(gomega.BeFalse(), "a failed update must not count as a change")
+	g.Expect(result.failedFRRUpdate).To(gomega.BeTrue(), "hold NAD withdrawals that depend on the failed update")
+	g.Expect(errors.Is(result.failureError(), updateErr)).To(gomega.BeTrue(), "the recorded failure must wrap the update error")
+	g.Expect(result.failureError().Error()).To(gomega.ContainSubstring("frrNamespace/"+desired.Name), "the recorded failure must identify the failed FRRConfiguration")
+	for _, action := range client.Actions() {
+		g.Expect(action.GetVerb()).NotTo(gomega.Equal("delete"), "keep duplicates until the desired update succeeds")
+	}
+
+	reject = false
+	result = frrGenerationResult{frrConfigs: []*frrapi.FRRConfiguration{desired}}
+	changed, err = tt.c.updateFRRConfigurations(context.Background(), "ra", &result)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a successful retry must not return an error")
+	g.Expect(changed).To(gomega.BeTrue(), "a successful update must count as a change")
+	g.Expect(result.failureError()).NotTo(gomega.HaveOccurred(), "a successful retry must clear the recorded failure")
+	g.Expect(tt.frrConfigNames()).To(gomega.ConsistOf("frrConfig", desired.Name), "delete the duplicate after the update succeeds")
+	g.Expect(tt.generatedConfigs("ra")["ra/frrConfig/node"].Spec).To(gomega.Equal(desired.Spec), "the retried update must write the desired configuration")
+}
+
+// TestUpdateFRRConfigurationsCreateFailure verifies that a failed create records a
+// node error for the affected configuration and leaves failedFRRUpdate false.
+func TestUpdateFRRConfigurationsCreateFailure(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	client := tt.fakeClientset.FRRClient.(*frrfake.Clientset)
+	createErr := errors.New("create failed")
+	client.PrependReactor("create", "frrconfigurations", func(ctesting.Action) (bool, runtime.Object, error) {
+		return true, nil, createErr
+	})
+
+	desired := generatedFRRConfig("desired", "node", true).FRRConfiguration()
+	result := frrGenerationResult{frrConfigs: []*frrapi.FRRConfiguration{desired}}
+	changed, err := tt.c.updateFRRConfigurations(context.Background(), "ra", &result)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a per-node create failure should be reported in result.nodeErrors")
+	g.Expect(changed).To(gomega.BeFalse(), "a failed create must not count as a change")
+	g.Expect(result.nodeErrors).To(gomega.HaveLen(1), "the single failed create should record one node error")
+	g.Expect(errors.Is(result.nodeErrors[0], createErr)).To(gomega.BeTrue(), "the node error must wrap the API create error")
+	g.Expect(result.nodeErrors[0].Error()).To(gomega.ContainSubstring("create FRRConfiguration frrNamespace/desired"),
+		"the node error must identify the create operation and the affected namespace/name")
+	g.Expect(result.failedFRRUpdate).To(gomega.BeFalse(), "a create failure alone must leave failedFRRUpdate false")
+}
+
 // TestDeleteIncompleteVTEPConfigurations checks that partial deletion failures remain retryable
 // without preventing cleanup of other rejected nodes.
 func TestDeleteIncompleteVTEPConfigurations(t *testing.T) {
@@ -257,14 +321,14 @@ func TestDeleteIncompleteVTEPConfigurations(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.FRRConfigurationIndexers())
 	cached, err := client.ApiV1beta1().FRRConfigurations("test").List(context.Background(), metav1.ListOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "listing configurations for the cache")
 	for i := range cached.Items {
 		g.Expect(indexer.Add(&cached.Items[i])).To(gomega.Succeed())
 	}
 	frrLister := frrlisters.NewFRRConfigurationLister(indexer)
-	c := &Controller{pendingFRR: newPendingWrites(indexer), frrClient: client, frrLister: frrLister}
+	c := &Controller{pendingFRR: newPendingWrites(indexer), frrClient: client, frrLister: frrLister, frrIndexer: indexer}
 	updated, err := c.deleteIncompleteVTEPConfigurations(context.Background(), "ra", sets.New("invalid-node"))
 	g.Expect(updated).To(gomega.BeTrue(), "successful deletion must be recorded despite other failures")
 	// The sample still counts the object deleted in this pass until the retry.
@@ -4460,9 +4524,16 @@ func (tt *frrReconcileTest) waitForDefaultNADCache() {
 	}, 5*time.Second).Should(gomega.Equal(current), "observe the latest default network intent")
 }
 
+// useFRRCache makes the controller read FRRConfigurations from indexer, so a
+// test can present a cache that lags the API.
+func (tt *frrReconcileTest) useFRRCache(indexer cache.Indexer) {
+	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(indexer)
+	tt.c.frrIndexer = indexer
+}
+
 func (tt *frrReconcileTest) frrCacheWithout(name string) cache.Indexer {
 	tt.t.Helper()
-	stale := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	stale := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.FRRConfigurationIndexers())
 	configs, err := tt.c.frrLister.List(labels.Everything())
 	tt.g.Expect(err).NotTo(gomega.HaveOccurred(), "construct the lagging FRR cache")
 	for _, cfg := range configs {
@@ -5612,15 +5683,15 @@ func TestLateGeneratedConfigQueuesOwner(t *testing.T) {
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "publish the initial network intent")
 	tt.waitForDefaultNADCache()
 	tt.waitForFRRCache()
-	lister := tt.c.frrLister
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(tt.frrCacheWithout(old.Name))
+	informerCache := tt.c.frrIndexer
+	tt.useFRRCache(tt.frrCacheWithout(old.Name))
 	_, err := tt.c.frrClient.ApiV1beta1().FRRConfigurations(old.Namespace).Create(ctx, old.FRRConfiguration(), metav1.CreateOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "create the obsolete export before its watch event arrives")
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "reconcile after deselection with the generated config still missing from the cache")
 	before := tt.generatedConfigs("ra")
 	g.Expect(slices.Collect(maps.Keys(before))).To(gomega.ConsistOf("ra/deselected/node", "ra/frrConfig/node"), "the old and current objects are both in the API")
 
-	tt.c.frrLister = lister
+	tt.useFRRCache(informerCache)
 	tt.waitForFRRCache()
 	queue := &controllerutil.FakeController{}
 	tt.c.raController = queue
@@ -5638,14 +5709,14 @@ func TestLateGeneratedConfigQueuesOwner(t *testing.T) {
 	// The same object can change twice before the first spec update reaches
 	// the cache. The rollback sees the original prefix and skips its write.
 	tt.waitForFRRCache()
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(tt.frrCacheWithout(""))
+	tt.useFRRCache(tt.frrCacheWithout(""))
 	tt.updateNodeSubnets("node", `{"default":"1.1.1.0/24"}`)
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "publish the replacement prefix")
 	tt.updateNodeSubnets("node", `{"default":"1.1.0.0/24"}`)
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "roll back with the original spec still cached")
 	updated := tt.generatedConfigs("ra")["ra/frrConfig/node"]
 	g.Expect(updated.Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"1.1.1.0/24"}), "the pending watch event carries the replacement")
-	tt.c.frrLister = lister
+	tt.useFRRCache(informerCache)
 	tt.waitForFRRCache()
 	original := before["ra/frrConfig/node"]
 	updated.Generation = original.Generation + 1 // The fake client does not increment generation.
@@ -6064,11 +6135,60 @@ func TestController_updateRAStatusDegraded(t *testing.T) {
 	}
 }
 
+// An RA's NAD updates involve only the NADs it selects and the NADs that
+// still reference it. Other NADs, however many or malformed, are not read.
+func TestNADUpdatesReadOnlyInvolvedNADs(t *testing.T) {
+	// Route advertisements need multi-network too, or the NAD index is not built.
+	previous := config.OVNKubernetesFeature
+	t.Cleanup(func() { config.OVNKubernetesFeature = previous })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
+	g := gomega.NewWithT(t)
+	nad := func(name string, annotations map[string]string) *nadtypes.NetworkAttachmentDefinition {
+		return &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: name, Name: name, Annotations: annotations}}
+	}
+	selected := nad("selected", nil)
+	deselected := nad("deselected", map[string]string{
+		types.OvnRouteAdvertisementsKey:       `["ra"]`,
+		types.OvnRouteAdvertisementsIntentKey: `{"ra":{}}`,
+	})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.NADIndexers())
+	for _, cached := range []*nadtypes.NetworkAttachmentDefinition{
+		selected,
+		deselected,
+		nad("other", map[string]string{types.OvnRouteAdvertisementsKey: `["east"]`}),
+		nad("malformed", map[string]string{types.OvnRouteAdvertisementsKey: `not json`}),
+	} {
+		g.Expect(indexer.Add(cached)).To(gomega.Succeed(), "add NAD %s to cache", cached.Name)
+	}
+	c := Controller{nadLister: nadlisters.NewNetworkAttachmentDefinitionLister(indexer), nadIndexer: indexer}
+
+	updates, err := c.getNADUpdates("ra", &util.RouteAdvertisementsIntent{}, []*nadtypes.NetworkAttachmentDefinition{selected})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a malformed NAD the RA does not involve must not block it")
+	updated := map[string]map[string]string{}
+	for _, update := range updates {
+		updated[update.nad.Name] = update.annotations
+	}
+	g.Expect(updated).To(gomega.HaveLen(2), "update only the selected and the deselected NADs")
+	g.Expect(updated["selected"][types.OvnRouteAdvertisementsKey]).To(gomega.MatchJSON(`["ra"]`), "reference the RA on the selected NAD")
+	g.Expect(updated["deselected"][types.OvnRouteAdvertisementsKey]).To(gomega.MatchJSON(`[]`), "withdraw the RA from the NAD it no longer selects")
+	g.Expect(updated["deselected"][types.OvnRouteAdvertisementsIntentKey]).To(gomega.MatchJSON(`{}`), "withdraw the RA's intent with its reference")
+
+	missing := nad("missing", nil)
+	_, err = c.getNADUpdates("ra", &util.RouteAdvertisementsIntent{}, []*nadtypes.NetworkAttachmentDefinition{selected, missing})
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("missing/missing")), "a selected NAD missing from the cache must be retried")
+}
+
 func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
+	// Route advertisements need multi-network too, or the NAD index is not built.
+	previous := config.OVNKubernetesFeature
+	t.Cleanup(func() { config.OVNKubernetesFeature = previous })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
 	g := gomega.NewWithT(t)
 	ctx := context.Background()
 	stale := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "blue", Name: "blue", ResourceVersion: "1"}}
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.NADIndexers())
 	g.Expect(indexer.Add(stale)).To(gomega.Succeed())
 
 	// East's write reached the API before west's reconcile saw it in the cache.
@@ -6101,7 +6221,7 @@ func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
 		return true, patched, client.Tracker().Update(action.GetResource(), patched, patched.Namespace)
 	})
 	nadLister := nadlisters.NewNetworkAttachmentDefinitionLister(indexer)
-	c := Controller{pendingNAD: newPendingWrites(indexer), nadClient: client, nadLister: nadLister}
+	c := Controller{pendingNAD: newPendingWrites(indexer), nadClient: client, nadLister: nadLister, nadIndexer: indexer}
 	updateWest := func() error {
 		updates, err := c.getNADUpdates("west", &util.RouteAdvertisementsIntent{TargetVRF: "green"}, []*nadtypes.NetworkAttachmentDefinition{stale})
 		g.Expect(err).NotTo(gomega.HaveOccurred(), "prepare west's NAD update")
@@ -6167,6 +6287,11 @@ func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
 }
 
 func TestNADReplacementPreservesOtherUpdates(t *testing.T) {
+	// Route advertisements need multi-network too, or the NAD index is not built.
+	previous := config.OVNKubernetesFeature
+	t.Cleanup(func() { config.OVNKubernetesFeature = previous })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
 	g := gomega.NewWithT(t)
 	blue := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "blue", Name: "blue", UID: "original"}}
 	green := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "green", Name: "green", UID: "green"}}
@@ -6174,10 +6299,10 @@ func TestNADReplacementPreservesOtherUpdates(t *testing.T) {
 
 	replacement := blue.DeepCopy()
 	replacement.UID = "replacement"
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.NADIndexers())
 	g.Expect(indexer.Add(replacement)).To(gomega.Succeed(), "cache the replacement for blue")
 	g.Expect(indexer.Add(green)).To(gomega.Succeed(), "cache the unchanged green NAD")
-	c := Controller{nadLister: nadlisters.NewNetworkAttachmentDefinitionLister(indexer)}
+	c := Controller{nadLister: nadlisters.NewNetworkAttachmentDefinitionLister(indexer), nadIndexer: indexer}
 
 	updates, err := c.getNADUpdates("west", &util.RouteAdvertisementsIntent{TargetVRF: "red"}, selected)
 	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("blue/blue")), "retry selection against the replacement")
@@ -6619,7 +6744,7 @@ func TestRollbackAfterNADPatchFailure(t *testing.T) {
 	// Freeze the FRR cache at blue. The fake client does not assign
 	// resource versions, so supply the version returned by the red update.
 	stale := tt.frrCacheWithout("")
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(stale)
+	tt.useFRRCache(stale)
 	tt.c.pendingFRR = newPendingWrites(stale)
 	version := 1
 	tt.fakeClientset.FRRClient.(Fake).PrependReactor("update", "frrconfigurations", func(action ctesting.Action) (bool, runtime.Object, error) {
