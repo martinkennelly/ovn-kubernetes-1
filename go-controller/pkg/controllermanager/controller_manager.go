@@ -35,6 +35,7 @@ import (
 	svccontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/services"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/udnenabledsvc"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/routeimport"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/poddispatch"
 	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
@@ -70,6 +71,7 @@ type ControllerManager struct {
 
 	// networkManager creates and deletes network controllers
 	networkManager     networkmanager.Controller
+	podEvents          *poddispatch.Distributor
 	routeImportManager routeimport.Controller
 	nodeController     *nodecontroller.NodeController
 	serviceController  *svccontroller.Controller
@@ -354,8 +356,10 @@ func (cm *ControllerManager) createACLLoggingMeter() error {
 
 // newCommonNetworkControllerInfo creates and returns the common networkController info
 func (cm *ControllerManager) newCommonNetworkControllerInfo(wf *factory.WatchFactory) *ovn.CommonNetworkControllerInfo {
-	return ovn.NewCommonNetworkControllerInfo(cm.client, cm.kube, wf, cm.recorder, cm.nbClient,
+	info := ovn.NewCommonNetworkControllerInfo(cm.client, cm.kube, wf, cm.recorder, cm.nbClient,
 		cm.sbClient, cm.podRecorder, cm.multicastSupport, cm.svcTemplateSupport, cm.nodeName)
+	info.PodEvents = cm.podEvents
+	return info
 }
 
 // initDefaultNetworkController creates the controller for default network
@@ -461,6 +465,11 @@ func (cm *ControllerManager) Start(ctx context.Context) error {
 				return fmt.Errorf("failed to start UDN node topology controller: %v", err)
 			}
 		}
+		if config.OVNKubernetesFeature.EnableMultiNetwork {
+			if err := cm.watchUserDefinedNetworkPods(); err != nil {
+				return fmt.Errorf("watching pods for OVN network controllers: %w", err)
+			}
+		}
 		if err = cm.networkManager.Start(); err != nil {
 			return fmt.Errorf("failed to start NAD Controller :%v", err)
 		}
@@ -481,6 +490,12 @@ func (cm *ControllerManager) Start(ctx context.Context) error {
 	return nil
 }
 
+func (cm *ControllerManager) watchUserDefinedNetworkPods() error {
+	recipients := ovn.PodEventRecipients(cm.watchFactory, cm.networkManager.Interface(), cm.portCache)
+	cm.podEvents = poddispatch.New(cm.watchFactory, recipients)
+	return cm.podEvents.Start()
+}
+
 // Stop gracefully stops all managed controllers
 func (cm *ControllerManager) Stop() {
 	// stop metric recorders
@@ -497,6 +512,9 @@ func (cm *ControllerManager) Stop() {
 			cm.nodeController.Stop()
 		}
 		cm.networkManager.Stop()
+	}
+	if cm.podEvents != nil {
+		cm.podEvents.Stop()
 	}
 
 	if cm.routeImportManager != nil {

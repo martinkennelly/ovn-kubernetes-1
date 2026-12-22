@@ -16,6 +16,7 @@ import (
 	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/poddispatch"
 	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
@@ -26,6 +27,7 @@ import (
 type userDefinedNetworkClusterManager struct {
 	// networkManager creates and deletes network controllers
 	networkManager networkmanager.Interface
+	podEvents      *poddispatch.Distributor
 	ovnClient      *util.OVNClusterManagerClientset
 	watchFactory   *factory.WatchFactory
 
@@ -51,6 +53,7 @@ func newUserDefinedNetworkClusterManager(
 		recorder:       recorder,
 		nodeReconciler: nodeReconciler,
 	}
+	sncm.podEvents = poddispatch.New(wf, podRecipients(networkManager))
 	return sncm, nil
 }
 
@@ -80,6 +83,7 @@ func (sncm *userDefinedNetworkClusterManager) NewNetworkController(nInfo util.Ne
 		sncm.errorReporter,
 		sncm.nodeReconciler,
 	)
+	sncc.podEvents = sncm.podEvents
 	return sncc, nil
 }
 

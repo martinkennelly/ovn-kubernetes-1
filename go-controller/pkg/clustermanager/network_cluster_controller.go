@@ -38,6 +38,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/persistentips"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/poddispatch"
 	objretry "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
@@ -61,8 +62,10 @@ type networkClusterController struct {
 	nodeReconciler *sharednode.NodeController
 
 	// retry framework for L2 pod ip allocation
-	podHandler *factory.Handler
-	retryPods  *objretry.RetryFramework
+	podHandler           *factory.Handler
+	podEvents            *poddispatch.Distributor
+	unregisterPodHandler func()
+	retryPods            *objretry.RetryFramework
 
 	// retry framework for persistent ip allocation
 	ipamClaimHandler    *factory.Handler
@@ -710,18 +713,33 @@ func (ncc *networkClusterController) Start(ctx context.Context) error {
 
 		start = time.Now()
 		klog.Infof("Cluster manager network controller %q starting Pod watcher...", ncc.GetNetworkName())
-		podHandler, err := ncc.retryPods.WatchResource()
-		if err != nil {
+		if err := ncc.watchPods(ctx); err != nil {
 			return fmt.Errorf("unable to watch pods: %w", err)
 		}
-		ncc.podHandler = podHandler
 		klog.Infof("Cluster manager network controller %q completed watch Pods. Took: %v", ncc.GetNetworkName(), time.Since(start))
 	}
 
 	return nil
 }
 
+func (ncc *networkClusterController) watchPods(ctx context.Context) error {
+	if ncc.podEvents != nil {
+		unregister, err := ncc.retryPods.WatchWith(ctx, ncc.GetNetworkName(), ncc.podEvents.Register)
+		if err != nil {
+			return err
+		}
+		ncc.unregisterPodHandler = unregister
+		return nil
+	}
+	handler, err := ncc.retryPods.WatchResource()
+	ncc.podHandler = handler
+	return err
+}
+
 func (ncc *networkClusterController) Stop() {
+	if ncc.unregisterPodHandler != nil {
+		ncc.unregisterPodHandler()
+	}
 	close(ncc.stopChan)
 	ncc.wg.Wait()
 
