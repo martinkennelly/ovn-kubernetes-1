@@ -134,7 +134,7 @@ type Controller struct {
 	raNetworksLock sync.RWMutex
 	raNetworks     map[string]sets.Set[string]
 
-	pendingFRR, pendingNAD *pendingWrites
+	pendingFRR, pendingNAD, pendingRA *pendingWrites
 }
 
 // networkRefReconcilerFunc adapts a function to the
@@ -197,6 +197,7 @@ func NewController(
 	}
 	c.pendingFRR = newPendingWrites(wf.FRRConfigurationsInformer().Informer().GetStore())
 	c.pendingNAD = newPendingWrites(wf.NADInformer().Informer().GetStore())
+	c.pendingRA = newPendingWrites(wf.RouteAdvertisementsInformer().Informer().GetStore())
 	if util.IsUplinkEnabled() {
 		c.uplinkStateLister = wf.UplinkStateInformer().Lister()
 	}
@@ -239,7 +240,7 @@ func NewController(
 		Threadiness:    1,
 		Informer:       wf.NodeCoreInformer().Informer(),
 		Lister:         wf.NodeCoreInformer().Lister().List,
-		ObjNeedsUpdate: nodeNeedsUpdate,
+		ObjNeedsUpdate: c.nodeNeedsUpdate,
 	}
 	c.nodeController = controllerutil.NewController("clustermanager routeadvertisements node controller", nodeConfig)
 
@@ -372,6 +373,16 @@ type reportedReconcileError struct {
 
 func (e *reportedReconcileError) Unwrap() error { return e.error }
 
+// getCachedRA returns the cached RA and whether the cache may still lack our
+// last status write to it. Check for the write before reading the RA: the
+// cache can catch up at any time, and an RA read before it did would pass for
+// current. At worst, the RA is newer than reported.
+func (c *Controller) getCachedRA(name string) (ra *ratypes.RouteAdvertisements, statusPending bool, err error) {
+	statusPending = c.pendingRA.waiting(name)
+	ra, err = c.raLister.Get(name)
+	return ra, statusPending, err
+}
+
 func (c *Controller) handleReconcileError(ctx context.Context, key string, errorstatus error) error {
 	// Preserve the published acceptance/degradation decision instead of
 	// replacing it with a global failure when retries are exhausted.
@@ -379,7 +390,7 @@ func (c *Controller) handleReconcileError(ctx context.Context, key string, error
 	if errors.As(errorstatus, &reported) {
 		return nil
 	}
-	ra, err := c.raLister.Get(key)
+	ra, statusPending, err := c.getCachedRA(key)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -391,7 +402,7 @@ func (c *Controller) handleReconcileError(ctx context.Context, key string, error
 		)
 	}
 
-	return c.updateRAStatus(ctx, ra, false, frrGenerationResult{err: errorstatus})
+	return c.updateRAStatus(ctx, ra, statusPending, frrGenerationResult{err: errorstatus})
 }
 
 // Reconcile RouteAdvertisements. For each selected FRRConfiguration and node,
@@ -444,7 +455,7 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 		klog.V(4).Infof("Finished syncing routeadvertisements %q, took %v", name, time.Since(startTime))
 	}()
 
-	ra, err := c.raLister.Get(name)
+	ra, statusPending, err := c.getCachedRA(name)
 	if err != nil && !apierrors.IsNotFound(err) {
 		result = reconcileResultError
 		return fmt.Errorf("failed to get RouteAdvertisements %q: %w", name, err)
@@ -456,7 +467,7 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 	}
 
 	generated := c.generateFRRConfigurations(ctx, ra)
-	hadUpdates, err := c.reconcileRouteAdvertisements(ctx, name, ra, &generated)
+	_, err = c.reconcileRouteAdvertisements(ctx, name, ra, &generated)
 	if err != nil {
 		result = reconcileResultError
 		return fmt.Errorf("failed to reconcile RouteAdvertisements %q: %w", name, err)
@@ -470,7 +481,7 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 	default:
 		result = reconcileResultError
 	}
-	if err := c.updateRAStatus(ctx, ra, hadUpdates, generated); err != nil {
+	if err := c.updateRAStatus(ctx, ra, statusPending, generated); err != nil {
 		result = reconcileResultError
 		return err
 	}
@@ -1710,6 +1721,12 @@ func (c *Controller) generateFRRConfiguration(
 				}
 			}
 
+			// Match the CRD default so the API server does not turn an unchanged
+			// neighbor into a spec difference on every reconciliation.
+			if neighbor.ToReceive.Allowed.Mode == "" {
+				neighbor.ToReceive.Allowed.Mode = frrtypes.AllowRestricted
+			}
+
 			vrfNeighbors[matchedVRF] = append(vrfNeighbors[matchedVRF], peer)
 			targetRouter.Neighbors = append(targetRouter.Neighbors, neighbor)
 		}
@@ -2518,7 +2535,8 @@ func parseNADAdvertisements(annotations map[string]string) ([]string, map[string
 }
 
 // updateRAStatus reports input acceptance separately from programming failures.
-func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvertisements, hadUpdates bool, result frrGenerationResult) error {
+// statusPending tells that ra may predate our last status write to it.
+func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvertisements, statusPending bool, result frrGenerationResult) error {
 	if ra == nil {
 		return nil
 	}
@@ -2581,7 +2599,12 @@ func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvert
 		Message:            degradedMessage,
 		ObservedGeneration: ra.Generation,
 	})
-	updateStatus := changed || degradedChanged || hadUpdates
+	// An apply carries the merged conditions, which keep their transition
+	// times, so it is a no-op unless a condition or the summary changed. If ra
+	// may predate our last status write that comparison proves nothing, so
+	// apply anyway. Holding the RA instead would end a failed reconcile without
+	// its error and reset the retry backoff.
+	updateStatus := changed || degradedChanged || ra.Status.Status != status || statusPending
 	if !updateStatus {
 		// Record the metric from the existing API-confirmed condition so it is
 		// populated after controller restarts, where the informer fires synthetic
@@ -2595,12 +2618,11 @@ func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvert
 		// errConfig/errPending are not retried, so make them visible in the
 		// logs and not just in the status; log only when the condition changes
 		// to avoid repeating the same warning on every reconcile of a steady
-		// error state, which can otherwise still update the status through
-		// hadUpdates
+		// error state, which can otherwise still update a stale summary
 		klog.Warningf("Reconciling RouteAdvertisements %q failed: %v", ra.Name, err)
 	}
 
-	_, err = c.raClient.K8sV1().RouteAdvertisements().ApplyStatus(
+	applied, err := c.raClient.K8sV1().RouteAdvertisements().ApplyStatus(
 		ctx,
 		raapply.RouteAdvertisements(ra.Name).WithStatus(
 			raapply.RouteAdvertisementsStatus().WithStatus(status).WithConditions(
@@ -2615,6 +2637,7 @@ func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvert
 	if err != nil {
 		return fmt.Errorf("failed to apply status for RouteAdvertisements %q: %w", ra.Name, err)
 	}
+	c.pendingRA.written(ra.Name, applied)
 	metrics.RecordRouteAdvertisementCondition(ra.Name, conditionTypeAccepted, cstatus)
 	metrics.RecordRouteAdvertisementCondition(ra.Name, conditionTypeDegraded, degradedStatus)
 
@@ -2752,6 +2775,9 @@ func isOwnUpdate(managedFields []metav1.ManagedFieldsEntry) bool {
 }
 
 func (c *Controller) raNeedsUpdate(oldObj, newObj *ratypes.RouteAdvertisements) bool {
+	// Forget our status write once the cache has it. It wakes nothing: no
+	// reconcile is held for it.
+	c.pendingRA.observed(newObj)
 	if raSelectionChanged(oldObj, newObj) {
 		if util.IsEVPNEnabled() {
 			c.raController.ReconcileAll()
@@ -2880,19 +2906,6 @@ func (c *Controller) nadNeedsUpdate(oldObj, newObj *nadtypes.NetworkAttachmentDe
 		oldObj.Annotations[types.OvnRouteAdvertisementsKey] != newObj.Annotations[types.OvnRouteAdvertisementsKey] ||
 		oldObj.Annotations[types.OvnRouteAdvertisementsIntentKey] != newObj.Annotations[types.OvnRouteAdvertisementsIntentKey] ||
 		oldObj.Annotations[types.OvnNetworkNameAnnotation] != newObj.Annotations[types.OvnNetworkNameAnnotation]
-}
-
-// nodeNeedsUpdate tracks inputs to advertisement generation, including the
-// InternalIPs used to filter managed self-peers.
-func nodeNeedsUpdate(oldObj, newObj *corev1.Node) bool {
-	return oldObj == nil || newObj == nil ||
-		!reflect.DeepEqual(oldObj.Labels, newObj.Labels) ||
-		!reflect.DeepEqual(oldObj.Status.Addresses, newObj.Status.Addresses) ||
-		util.NodeSubnetAnnotationChanged(oldObj, newObj) ||
-		util.NodePrimaryDPUHostAddrAnnotationChanged(oldObj, newObj) ||
-		util.NodeL3GatewayAnnotationChanged(oldObj, newObj) ||
-		util.NodeChassisIDAnnotationChanged(oldObj, newObj) ||
-		util.NodeVTEPsAnnotationChanged(oldObj, newObj)
 }
 
 func uplinkStateNeedsUpdate(oldObj, newObj *uplinkv1alpha1.UplinkState) bool {
