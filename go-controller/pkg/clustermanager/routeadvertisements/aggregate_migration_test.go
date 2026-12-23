@@ -88,6 +88,208 @@ func TestAggregateMigrationResumesWithFreshReloads(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 }
 
+func TestReloadAcknowledgedRevisionFallback(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	ctx, c := t.Context(), tt.c
+	node, err := c.nodeLister.Get("node")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	configs := []*frrtypes.FRRConfiguration{{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  "frrNamespace",
+			Name:       "aggregate",
+			UID:        "aggregate-uid",
+			Generation: 1,
+			Labels:     map[string]string{aggregateLabel: "true"},
+		},
+		Spec: frrtypes.FRRConfigurationSpec{NodeSelector: metav1.LabelSelector{}},
+	}}
+	want, err := matchingFRRRevision(node, configs)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(want).NotTo(gomega.BeEmpty())
+
+	success := func(conversionRevision, reloadRevision string) frrInputStatus {
+		return frrInputStatus{
+			LastConversionResult:   "success",
+			LastConversionRevision: conversionRevision,
+			LastReloadResult:       "success",
+			LastReloadRevision:     reloadRevision,
+		}
+	}
+	bothAnnotations := func(revision string) map[string]string {
+		return map[string]string{
+			conversionRevisionAnnotation: revision,
+			reloadRevisionAnnotation:     revision,
+		}
+	}
+	tests := []struct {
+		name        string
+		status      frrInputStatus
+		annotations map[string]string
+		configs     []*frrtypes.FRRConfiguration
+		want        bool
+	}{
+		{
+			name:    "status only success",
+			status:  success(want, want),
+			configs: configs,
+			want:    true,
+		},
+		{
+			name:        "pruned status with both annotations",
+			status:      success("", ""),
+			annotations: bothAnnotations(want),
+			configs:     configs,
+			want:        true,
+		},
+		{
+			name:        "conversion revision falls back independently",
+			status:      success("", want),
+			annotations: map[string]string{conversionRevisionAnnotation: want},
+			configs:     configs,
+			want:        true,
+		},
+		{
+			name:        "reload revision falls back independently",
+			status:      success(want, ""),
+			annotations: map[string]string{reloadRevisionAnnotation: want},
+			configs:     configs,
+			want:        true,
+		},
+		{
+			name:        "stale annotations do not override valid status",
+			status:      success(want, want),
+			annotations: bothAnnotations("stale"),
+			configs:     configs,
+			want:        true,
+		},
+		{
+			name:        "matching annotation does not override wrong non-empty status",
+			status:      success("wrong", want),
+			annotations: bothAnnotations(want),
+			configs:     configs,
+			want:        false,
+		},
+		{
+			name:    "missing annotations fail closed",
+			status:  success("", ""),
+			configs: configs,
+			want:    false,
+		},
+		{
+			name:        "partial annotations fail closed",
+			status:      success("", ""),
+			annotations: map[string]string{conversionRevisionAnnotation: want},
+			configs:     configs,
+			want:        false,
+		},
+		{
+			name: "non-success conversion result fails closed",
+			status: frrInputStatus{
+				LastConversionResult: "failed",
+				LastReloadResult:     "success",
+			},
+			annotations: bothAnnotations(want),
+			configs:     configs,
+			want:        false,
+		},
+		{
+			name: "non-success reload result fails closed",
+			status: frrInputStatus{
+				LastConversionResult: "success",
+				LastReloadResult:     "failed",
+			},
+			annotations: bothAnnotations(want),
+			configs:     configs,
+			want:        false,
+		},
+		{
+			name: "annotation updated before status result fails closed",
+			status: frrInputStatus{
+				LastReloadResult:   "success",
+				LastReloadRevision: want,
+			},
+			annotations: bothAnnotations(want),
+			configs:     configs,
+			want:        false,
+		},
+		{
+			name:        "empty want fails closed even with matching empty revisions",
+			status:      success("", ""),
+			annotations: bothAnnotations(""),
+			configs:     nil,
+			want:        false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			tt.serveFRRNodeState(tc.status, tc.annotations)
+			got, err := c.reloadAcknowledged(ctx, "node", tc.configs)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(got).To(gomega.Equal(tc.want))
+		})
+	}
+}
+
+func TestReadFRRNodeStatusDoesNotConsumeRevisionAnnotations(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	// Emulate a status/annotation update gap: the annotation is current while
+	// the status result and revision are still empty. Failure observation must
+	// not treat the annotation as an authoritative failed conversion.
+	tt.serveFRRNodeState(frrInputStatus{}, map[string]string{
+		conversionRevisionAnnotation: "current-revision",
+		reloadRevisionAnnotation:     "current-revision",
+	})
+	status, err := tt.c.readFRRNodeStatus(t.Context(), "node")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(status.LastConversionRevision).To(gomega.BeEmpty())
+	g.Expect(status.LastReloadRevision).To(gomega.BeEmpty())
+	g.Expect(status.failure("current-revision")).To(gomega.BeEmpty())
+}
+
+func TestAggregateMigrationResumesWithPrunedRevisionStatus(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	config.OVNKubernetesFeature.EnableEVPN = false
+	tt.useTypedPeeringTemplate()
+	ctx, c := t.Context(), tt.c
+	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+	g.Expect(tt.generatedConfigs("ra")).To(gomega.HaveLen(1))
+
+	var revision string
+	tt.prepareFrozenMigrationWithPrunedRevisions(&revision)
+	node, err := c.nodeLister.Get("node")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	restart := func() error {
+		c.aggregate = c.newAggregateController()
+		return c.bootstrapAggregatePublisher(ctx)
+	}
+	acknowledge := func() {
+		configs, err := c.listFRRConfigurations(ctx)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		revision, err = matchingFRRRevision(node, configs)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(revision).NotTo(gomega.BeEmpty())
+	}
+
+	g.Expect(restart()).To(gomega.MatchError(gomega.ContainSubstring("awaiting the published aggregate revision")))
+	g.Expect(restart()).To(gomega.MatchError(gomega.ContainSubstring("waiting for FRR to reload the current inputs")))
+	g.Expect(tt.generatedConfigs("ra")).To(gomega.HaveLen(1))
+	acknowledge()
+	g.Expect(restart()).To(gomega.MatchError(gomega.ContainSubstring("awaiting FRR reload after legacy cleanup")))
+	g.Expect(tt.generatedConfigs("ra")).To(gomega.BeEmpty())
+	g.Expect(restart()).To(gomega.MatchError(gomega.ContainSubstring("waiting for FRR to reload the current inputs")))
+	acknowledge()
+	g.Expect(restart()).To(gomega.Succeed())
+	state, err := c.migrationState(ctx)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(state.Data[migrationPhaseKey]).To(gomega.Equal(migrationDone))
+	_, err = c.kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, migrationName, metav1.GetOptions{})
+	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+}
+
 func TestAggregateMigrationStartIgnoresForbiddenState(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")
@@ -237,6 +439,14 @@ func (tt *frrReconcileTest) allowFRRDryRunWrites() {
 }
 
 func (tt *frrReconcileTest) prepareFrozenMigration(revision *string) {
+	tt.prepareFrozenMigrationWithRevisionSource(revision, false)
+}
+
+func (tt *frrReconcileTest) prepareFrozenMigrationWithPrunedRevisions(revision *string) {
+	tt.prepareFrozenMigrationWithRevisionSource(revision, true)
+}
+
+func (tt *frrReconcileTest) prepareFrozenMigrationWithRevisionSource(revision *string, pruned bool) {
 	tt.t.Helper()
 	ctx, c, g := tt.t.Context(), tt.c, tt.g
 	ns := config.Kubernetes.OVNConfigNamespace
@@ -264,8 +474,42 @@ func (tt *frrReconcileTest) prepareFrozenMigration(revision *string) {
 	c.frrClient = migrationFRRClient{frr, &restfake.RESTClient{
 		GroupVersion: frrtypes.GroupVersion, NegotiatedSerializer: frrscheme.Codecs.WithoutConversion(),
 		Client: restfake.CreateHTTPClient(func(_ *http.Request) (*http.Response, error) {
-			status := frrInputStatus{"success", *revision, "success", *revision}
-			body, err := json.Marshal(map[string]frrInputStatus{"status": status})
+			status := frrInputStatus{
+				LastConversionResult: "success",
+				LastReloadResult:     "success",
+			}
+			// Status-populated responses carry stale annotations to prove
+			// status precedence. Pruned responses emulate an old CRD that
+			// only publishes the revision digests as annotations.
+			annotations := map[string]string{
+				conversionRevisionAnnotation: "stale-conversion-revision",
+				reloadRevisionAnnotation:     "stale-reload-revision",
+			}
+			if pruned {
+				annotations[conversionRevisionAnnotation] = *revision
+				annotations[reloadRevisionAnnotation] = *revision
+			} else {
+				status.LastConversionRevision = *revision
+				status.LastReloadRevision = *revision
+			}
+			body, err := json.Marshal(map[string]interface{}{
+				"metadata": map[string]interface{}{"annotations": annotations},
+				"status":   status,
+			})
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, err
+		}),
+	}}
+}
+
+func (tt *frrReconcileTest) serveFRRNodeState(status frrInputStatus, annotations map[string]string) {
+	tt.t.Helper()
+	tt.c.frrClient = migrationFRRClient{tt.fakeClientset.FRRClient, &restfake.RESTClient{
+		GroupVersion: frrtypes.GroupVersion, NegotiatedSerializer: frrscheme.Codecs.WithoutConversion(),
+		Client: restfake.CreateHTTPClient(func(_ *http.Request) (*http.Response, error) {
+			body, err := json.Marshal(map[string]interface{}{
+				"metadata": map[string]interface{}{"annotations": annotations},
+				"status":   status,
+			})
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, err
 		}),
 	}}

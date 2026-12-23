@@ -25,6 +25,20 @@ type frrInputStatus struct {
 	LastReloadRevision     string `json:"lastReloadRevision"`
 }
 
+const (
+	conversionRevisionAnnotation = "frrk8s.metallb.io/last-conversion-revision"
+	reloadRevisionAnnotation     = "frrk8s.metallb.io/last-reload-revision"
+)
+
+// frrNodeState keeps the status result authoritative. FRR-K8s mirrors the
+// revision digests into annotations when an older FRRNodeState CRD prunes the
+// status revision fields, but status and annotations are not written
+// atomically, so annotations are only a fallback for acknowledgement.
+type frrNodeState struct {
+	Status      frrInputStatus
+	Annotations map[string]string
+}
+
 // matchingFRRRevision uses the same input identity as the FRR-K8s daemon.
 func matchingFRRRevision(node *corev1.Node, configs []*frrtypes.FRRConfiguration) (string, error) {
 	var versions []string
@@ -46,15 +60,26 @@ func matchingFRRRevision(node *corev1.Node, configs []*frrtypes.FRRConfiguration
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(versions, "\n")))), nil
 }
 
-func (c *Controller) readFRRNodeStatus(ctx context.Context, node string) (frrInputStatus, error) {
+func (c *Controller) readFRRNodeState(ctx context.Context, node string) (frrNodeState, error) {
 	var state struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
 		Status frrInputStatus `json:"status"`
 	}
 	data, err := c.frrClient.ApiV1beta1().RESTClient().Get().Resource("frrnodestates").Name(node).DoRaw(ctx)
 	if err != nil {
-		return state.Status, err
+		return frrNodeState{Status: state.Status}, err
 	}
 	err = json.Unmarshal(data, &state)
+	return frrNodeState{Status: state.Status, Annotations: state.Metadata.Annotations}, err
+}
+
+// readFRRNodeStatus deliberately returns only status so failure observation
+// cannot consume annotation fallback values during a status/annotation update
+// gap. Revision acknowledgement uses readFRRNodeState instead.
+func (c *Controller) readFRRNodeStatus(ctx context.Context, node string) (frrInputStatus, error) {
+	state, err := c.readFRRNodeState(ctx, node)
 	return state.Status, err
 }
 
