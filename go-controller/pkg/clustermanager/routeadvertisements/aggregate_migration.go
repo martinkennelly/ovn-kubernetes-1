@@ -165,12 +165,25 @@ func (c *Controller) reloadAcknowledged(ctx context.Context, nodeName string, cu
 	if err != nil {
 		return false, err
 	}
-	status, err := c.readFRRNodeStatus(ctx, nodeName)
+	state, err := c.readFRRNodeState(ctx, nodeName)
 	if err != nil {
 		return false, err
 	}
-	return want != "" && status.LastConversionResult == "success" && status.LastConversionRevision == want &&
-		status.LastReloadResult == "success" && status.LastReloadRevision == want, nil
+	// FRR-K8s mirrors revision digests into annotations when an older
+	// FRRNodeState CRD prunes the status revision fields. Resolve each field
+	// independently: a non-empty status revision stays authoritative, and the
+	// annotation is only a fallback. Results always come from status, and the
+	// annotation must never override a non-empty mismatched status revision.
+	conversionRevision := state.Status.LastConversionRevision
+	if conversionRevision == "" {
+		conversionRevision = state.Annotations[conversionRevisionAnnotation]
+	}
+	reloadRevision := state.Status.LastReloadRevision
+	if reloadRevision == "" {
+		reloadRevision = state.Annotations[reloadRevisionAnnotation]
+	}
+	return want != "" && state.Status.LastConversionResult == "success" && conversionRevision == want &&
+		state.Status.LastReloadResult == "success" && reloadRevision == want, nil
 }
 
 func (c *Controller) withdrawLegacyAggregateInputs(ctx context.Context, legacy []*frrtypes.FRRConfiguration, inputs uint64) error {
