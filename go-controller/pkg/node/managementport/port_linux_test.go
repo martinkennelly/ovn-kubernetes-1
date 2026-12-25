@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/urfave/cli/v2"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -731,8 +732,93 @@ var _ = Describe("Management Port tests", func() {
 				netlinkOpsMock.On("RouteListFiltered", netlink.FAMILY_V4, routeFilter, routeFilterMask).Return([]netlink.Route{staleRoute}, nil)
 				netlinkOpsMock.On("RouteDel", &staleRoute).Return(nil)
 
-				err := reconcileNoOverlayPodRouteViaManagementPort(linkMock, cfg, routemanager.NewController())
+				err := reconcileNoOverlayPodRouteViaManagementPort(linkMock, cfg, routemanager.NewController(), nil)
 				Expect(err).NotTo(HaveOccurred())
+			})
+		})
+
+		Context("Management port route snapshots", func() {
+			const linkIndex = 10
+
+			var (
+				gwIP           net.IP
+				ifAddr         *net.IPNet
+				clusterSubnets []*net.IPNet
+				podSubnet      *net.IPNet
+				mpcfg          *managementPortConfig
+				cfg            *managementPortIPFamilyConfig
+			)
+
+			BeforeEach(func() {
+				gwIP = ovntest.MustParseIP("10.1.1.1")
+				ifAddr = &net.IPNet{
+					IP:   ovntest.MustParseIP("10.1.1.2"),
+					Mask: net.CIDRMask(24, 32),
+				}
+				clusterSubnets = []*net.IPNet{
+					ovntest.MustParseIPNet("10.128.0.0/14"),
+					ovntest.MustParseIPNet("10.132.0.0/14"),
+				}
+				podSubnet = ovntest.MustParseIPNet("10.1.0.0/16")
+				mpcfg = &managementPortConfig{
+					gwMAC: ovntest.MustParseMAC("0a:58:0a:01:01:01"),
+				}
+				cfg = &managementPortIPFamilyConfig{
+					clusterSubnets: clusterSubnets,
+					podSubnets:     []*net.IPNet{podSubnet},
+					ifAddr:         ifAddr,
+					gwIP:           gwIP,
+				}
+
+				linkMock.On("Attrs").Return(&netlink.LinkAttrs{Name: mgmtPortName, Index: linkIndex})
+				netlinkOpsMock.On("AddrList", linkMock, netlink.FAMILY_V4).Return([]netlink.Addr{{IPNet: ifAddr}}, nil)
+				netlinkOpsMock.On("RouteReplace", mock.Anything).Return(nil).Twice()
+				netlinkOpsMock.On("RuleListFiltered", netlink.FAMILY_V4, mock.Anything, mock.Anything).Return([]netlink.Rule{}, nil).Once()
+				netlinkOpsMock.On("NeighList", linkIndex, netlink.FAMILY_V4).Return([]netlink.Neigh{{
+					IP:           gwIP,
+					HardwareAddr: mpcfg.gwMAC,
+					State:        netlink.NUD_PERMANENT,
+				}}, nil)
+			})
+
+			It("uses one route dump per family for route checks and stale route cleanup", func() {
+				config.OVNKubernetesFeature.EnableManagementPortRouteSnapshot = true
+
+				staleRoute := netlink.Route{
+					LinkIndex: linkIndex,
+					Gw:        gwIP,
+					Dst:       podSubnet,
+					Table:     ovnkubeMgmPortRT,
+				}
+				netlinkOpsMock.On("RouteListFiltered", netlink.FAMILY_V4, &netlink.Route{}, netlink.RT_FILTER_TABLE).
+					Return([]netlink.Route{
+						{LinkIndex: linkIndex, Gw: gwIP, Dst: clusterSubnets[0], Table: unix.RT_TABLE_MAIN},
+						{LinkIndex: linkIndex, Gw: gwIP, Dst: clusterSubnets[1], Table: unix.RT_TABLE_MAIN},
+						staleRoute,
+					}, nil).Once()
+				netlinkOpsMock.On("RouteDel", &staleRoute).Return(nil).Once()
+
+				err := setupManagementPortIPFamilyConfig(linkMock, mpcfg, cfg, routemanager.NewController())
+				Expect(err).NotTo(HaveOccurred())
+				netlinkOpsMock.AssertNumberOfCalls(GinkgoT(), "RouteListFiltered", 1)
+			})
+
+			It("keeps per-subnet route lookups when the snapshot is disabled", func() {
+				config.OVNKubernetesFeature.EnableManagementPortRouteSnapshot = false
+
+				routeFilterMask := netlink.RT_FILTER_DST | netlink.RT_FILTER_OIF | netlink.RT_FILTER_GW
+				for _, subnet := range clusterSubnets {
+					routeFilter := &netlink.Route{Dst: subnet, LinkIndex: linkIndex, Gw: gwIP}
+					netlinkOpsMock.On("RouteListFiltered", netlink.FAMILY_V4, routeFilter, routeFilterMask).
+						Return([]netlink.Route{{LinkIndex: linkIndex, Gw: gwIP, Dst: subnet, Table: unix.RT_TABLE_MAIN}}, nil).Once()
+				}
+				staleRouteFilter := &netlink.Route{Dst: podSubnet, Table: ovnkubeMgmPortRT}
+				netlinkOpsMock.On("RouteListFiltered", netlink.FAMILY_V4, staleRouteFilter, netlink.RT_FILTER_DST|netlink.RT_FILTER_TABLE).
+					Return([]netlink.Route{}, nil).Once()
+
+				err := setupManagementPortIPFamilyConfig(linkMock, mpcfg, cfg, routemanager.NewController())
+				Expect(err).NotTo(HaveOccurred())
+				netlinkOpsMock.AssertNumberOfCalls(GinkgoT(), "RouteListFiltered", len(clusterSubnets)+1)
 			})
 		})
 

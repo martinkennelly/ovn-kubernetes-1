@@ -18,6 +18,8 @@ import (
 	"github.com/coreos/go-iptables/iptables"
 	"github.com/vishvananda/netlink"
 
+	"golang.org/x/sys/unix"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	utilnet "k8s.io/utils/net"
@@ -305,9 +307,23 @@ func setupManagementPortIPFamilyConfig(link netlink.Link, mpcfg *managementPortC
 		return err
 	}
 
+	var routeSnapshot *managementPortRouteSnapshot
+	if config.OVNKubernetesFeature.EnableManagementPortRouteSnapshot {
+		family := netlink.FAMILY_V4
+		if utilnet.IsIPv6(cfg.gwIP) {
+			family = netlink.FAMILY_V6
+		}
+		routeSnapshot = newManagementPortRouteSnapshot(family)
+	}
+
 	// now check for addition of any missing routes
 	for _, subnet := range cfg.clusterSubnets {
-		route, err := util.LinkRouteGetByDstAndGw(link, cfg.gwIP, subnet)
+		var route *netlink.Route
+		if routeSnapshot != nil {
+			route, err = routeSnapshot.routeByDstAndGateway(subnet, link.Attrs().Index, cfg.gwIP)
+		} else {
+			route, err = util.LinkRouteGetByDstAndGw(link, cfg.gwIP, subnet)
+		}
 		if err != nil || route == nil {
 			// we need to warn so that it can be debugged as to why routes are incorrect
 			klog.Warningf("Missing or unable to find route entry for subnet %s via gateway %s on link %v with MTU: %d", subnet, cfg.gwIP, ifName, config.Default.RoutableMTU)
@@ -319,7 +335,7 @@ func setupManagementPortIPFamilyConfig(link netlink.Link, mpcfg *managementPortC
 			klog.Warningf("Could not add route entry for subnet %s via gateway %s: %v", subnet, cfg.gwIP, err)
 		}
 	}
-	if err := reconcileNoOverlayPodRouteViaManagementPort(link, cfg, routeManager); err != nil {
+	if err := reconcileNoOverlayPodRouteViaManagementPort(link, cfg, routeManager, routeSnapshot); err != nil {
 		return err
 	}
 
@@ -346,11 +362,51 @@ func shouldConfigureNoOverlayPodRouteViaManagementPort() bool {
 		config.Default.Transport == types.NetworkTransportNoOverlay
 }
 
-func reconcileNoOverlayPodRouteViaManagementPort(link netlink.Link, cfg *managementPortIPFamilyConfig, routeManager *routemanager.Controller) error {
+type managementPortRouteSnapshot struct {
+	routes []netlink.Route
+	err    error
+}
+
+func newManagementPortRouteSnapshot(family int) *managementPortRouteSnapshot {
+	// An empty table with RT_FILTER_TABLE includes the main table and all VRF
+	// tables. Without the table filter, netlink omits non-main tables.
+	routes, err := util.GetNetLinkOps().RouteListFiltered(family, &netlink.Route{}, netlink.RT_FILTER_TABLE)
+	return &managementPortRouteSnapshot{routes: routes, err: err}
+}
+
+func (s *managementPortRouteSnapshot) routeByDstAndGateway(subnet *net.IPNet, linkIndex int, gwIP net.IP) (*netlink.Route, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	for i := range s.routes {
+		route := &s.routes[i]
+		if route.Table != unix.RT_TABLE_MAIN || route.LinkIndex != linkIndex ||
+			!route.Gw.Equal(gwIP) || !util.IsIPNetEqual(route.Dst, subnet) {
+			continue
+		}
+		return route, nil
+	}
+	return nil, nil
+}
+
+func (s *managementPortRouteSnapshot) routesByDstAndTable(subnet *net.IPNet, table int) ([]netlink.Route, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	var routes []netlink.Route
+	for _, route := range s.routes {
+		if route.Table == table && util.IsIPNetEqual(route.Dst, subnet) {
+			routes = append(routes, route)
+		}
+	}
+	return routes, nil
+}
+
+func reconcileNoOverlayPodRouteViaManagementPort(link netlink.Link, cfg *managementPortIPFamilyConfig, routeManager *routemanager.Controller, routeSnapshot *managementPortRouteSnapshot) error {
 	if shouldConfigureNoOverlayPodRouteViaManagementPort() {
 		return setupNoOverlayPodRouteViaManagementPort(link, cfg, routeManager)
 	}
-	return cleanupNoOverlayPodRouteViaManagementPort(cfg, routeManager)
+	return cleanupNoOverlayPodRouteViaManagementPort(cfg, routeManager, routeSnapshot)
 }
 
 func setupNoOverlayPodRouteViaManagementPort(link netlink.Link, cfg *managementPortIPFamilyConfig, routeManager *routemanager.Controller) error {
@@ -373,7 +429,7 @@ func setupNoOverlayPodRouteViaManagementPort(link netlink.Link, cfg *managementP
 	return nil
 }
 
-func cleanupNoOverlayPodRouteViaManagementPort(cfg *managementPortIPFamilyConfig, routeManager *routemanager.Controller) error {
+func cleanupNoOverlayPodRouteViaManagementPort(cfg *managementPortIPFamilyConfig, routeManager *routemanager.Controller, routeSnapshot *managementPortRouteSnapshot) error {
 	for _, subnet := range cfg.podSubnets {
 		if err := deleteNoOverlayPodRoutingRule(subnet); err != nil {
 			return err
@@ -388,7 +444,13 @@ func cleanupNoOverlayPodRouteViaManagementPort(cfg *managementPortIPFamilyConfig
 			Table: ovnkubeMgmPortRT,
 		}
 		filterMask := netlink.RT_FILTER_DST | netlink.RT_FILTER_TABLE
-		routes, err := util.GetNetLinkOps().RouteListFiltered(family, routeFilter, filterMask)
+		var routes []netlink.Route
+		var err error
+		if routeSnapshot != nil {
+			routes, err = routeSnapshot.routesByDstAndTable(subnet, ovnkubeMgmPortRT)
+		} else {
+			routes, err = util.GetNetLinkOps().RouteListFiltered(family, routeFilter, filterMask)
+		}
 		if err != nil {
 			return fmt.Errorf("could not list no-overlay pod routes for subnet %s in table %d: %w",
 				subnet, ovnkubeMgmPortRT, err)
