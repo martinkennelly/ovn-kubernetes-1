@@ -266,6 +266,7 @@ enable-network-connect=false
 enable-uplink=false
 enable-preconfigured-udn-addresses=false
 enable-route-advertisements=false
+enable-management-port-route-snapshot=false
 advertised-udn-isolation-mode=strict
 enable-multi-external-gateway=false
 enable-admin-network-policy=false
@@ -446,6 +447,7 @@ var _ = Describe("Config Operations", func() {
 			gomega.Expect(OVNKubernetesFeature.EnableUplink).To(gomega.BeFalse())
 			gomega.Expect(OVNKubernetesFeature.EnablePreconfiguredUDNAddresses).To(gomega.BeFalse())
 			gomega.Expect(OVNKubernetesFeature.EnableRouteAdvertisements).To(gomega.BeFalse())
+			gomega.Expect(OVNKubernetesFeature.EnableManagementPortRouteSnapshot).To(gomega.BeFalse())
 			gomega.Expect(OVNKubernetesFeature.EnableMultiNetworkPolicy).To(gomega.BeFalse())
 			gomega.Expect(OVNKubernetesFeature.EnableMultiExternalGateway).To(gomega.BeFalse())
 			gomega.Expect(OVNKubernetesFeature.EnableAdminNetworkPolicy).To(gomega.BeFalse())
@@ -594,6 +596,7 @@ routing-table-id-start=2002
 			"enable-uplink=true",
 			"enable-preconfigured-udn-addresses=true",
 			"enable-route-advertisements=true",
+			"enable-management-port-route-snapshot=true",
 			"advertised-udn-isolation-mode=loose",
 			"enable-multi-external-gateway=true",
 			"enable-admin-network-policy=true",
@@ -697,6 +700,7 @@ routing-table-id-start=2002
 			gomega.Expect(OVNKubernetesFeature.EnableUplink).To(gomega.BeTrue())
 			gomega.Expect(OVNKubernetesFeature.EnablePreconfiguredUDNAddresses).To(gomega.BeTrue())
 			gomega.Expect(OVNKubernetesFeature.EnableRouteAdvertisements).To(gomega.BeTrue())
+			gomega.Expect(OVNKubernetesFeature.EnableManagementPortRouteSnapshot).To(gomega.BeTrue())
 			gomega.Expect(OVNKubernetesFeature.AdvertisedUDNIsolationMode).To(gomega.Equal(AdvertisedUDNIsolationModeLoose))
 			gomega.Expect(OVNKubernetesFeature.EnableMultiExternalGateway).To(gomega.BeTrue())
 			gomega.Expect(OVNKubernetesFeature.EnableAdminNetworkPolicy).To(gomega.BeTrue())
@@ -812,6 +816,7 @@ routing-table-id-start=2002
 			gomega.Expect(OVNKubernetesFeature.EnableUplink).To(gomega.BeTrue())
 			gomega.Expect(OVNKubernetesFeature.EnablePreconfiguredUDNAddresses).To(gomega.BeTrue())
 			gomega.Expect(OVNKubernetesFeature.EnableRouteAdvertisements).To(gomega.BeTrue())
+			gomega.Expect(OVNKubernetesFeature.EnableManagementPortRouteSnapshot).To(gomega.BeTrue())
 			gomega.Expect(OVNKubernetesFeature.AdvertisedUDNIsolationMode).To(gomega.Equal(AdvertisedUDNIsolationModeLoose))
 			gomega.Expect(OVNKubernetesFeature.EnableMultiNetworkPolicy).To(gomega.BeTrue())
 			gomega.Expect(OVNKubernetesFeature.EnableMultiExternalGateway).To(gomega.BeTrue())
@@ -888,6 +893,7 @@ routing-table-id-start=2002
 			"-enable-uplink=true",
 			"-enable-preconfigured-udn-addresses=true",
 			"-enable-route-advertisements=true",
+			"-enable-management-port-route-snapshot=true",
 			"-advertised-udn-isolation-mode=loose",
 			"-enable-multi-external-gateway=true",
 			"-enable-admin-network-policy=true",

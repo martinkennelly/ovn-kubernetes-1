@@ -584,6 +584,10 @@ type OVNKubernetesFeatureConfig struct {
 	EnableObservability               bool `gcfg:"enable-observability"`
 	EnableNetworkQoS                  bool `gcfg:"enable-network-qos"`
 	AllowICMPNetworkPolicy            bool `gcfg:"allow-icmp-network-policy"`
+
+	// EnableManagementPortRouteSnapshot serves management-port route lookups
+	// from one route table snapshot per address family and reconcile.
+	EnableManagementPortRouteSnapshot bool `gcfg:"enable-management-port-route-snapshot"`
 	// DisableKubevirtLiveMigration turns off KubeVirt live migration on all
 	// networks. A migration is recognized from pod annotations and labels, so
 	// anyone who can create pods in a namespace can claim to be the migration
@@ -1377,6 +1381,12 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "Publish compatible OVN route advertisements in shared FRRConfiguration shards.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnableFRRConfigurationAggregation,
 		Value:       OVNKubernetesFeature.EnableFRRConfigurationAggregation,
+	},
+	&cli.BoolFlag{
+		Name:        "enable-management-port-route-snapshot",
+		Usage:       "Use one route table snapshot per address family when reconciling the management port, reducing netlink route dumps at scale.",
+		Destination: &cliConfig.OVNKubernetesFeature.EnableManagementPortRouteSnapshot,
+		Value:       OVNKubernetesFeature.EnableManagementPortRouteSnapshot,
 	},
 	&cli.BoolFlag{
 		Name:        "enable-evpn",
