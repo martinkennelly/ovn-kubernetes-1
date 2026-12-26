@@ -7551,3 +7551,30 @@ func TestReconcileDefaultedReceiveMode(t *testing.T) {
 		g.Expect(action.GetVerb()).NotTo(gomega.Equal("update"))
 	}
 }
+
+func TestNewControllerUsesRouteAdvertisementsFRRClient(t *testing.T) {
+	previous := config.OVNKubernetesFeature.EnableRouteAdvertisements
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
+	previousMultiNetwork := config.OVNKubernetesFeature.EnableMultiNetwork
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	t.Cleanup(func() {
+		config.OVNKubernetesFeature.EnableRouteAdvertisements = previous
+		config.OVNKubernetesFeature.EnableMultiNetwork = previousMultiNetwork
+	})
+
+	fakeClientset := util.GetOVNClientset().GetClusterManagerClientset()
+	raFRRClient := frrfake.NewSimpleClientset()
+	fakeClientset.FRRClient = frrfake.NewSimpleClientset()
+	fakeClientset.RouteAdvertisementsFRRClient = raFRRClient
+
+	wf, err := factory.NewClusterManagerWatchFactory(fakeClientset)
+	if err != nil {
+		t.Fatalf("creating watch factory: %v", err)
+	}
+	defer wf.Shutdown()
+
+	c := NewController(networkmanager.Default().Interface(), wf, fakeClientset)
+	if c.frrClient != raFRRClient {
+		t.Fatalf("expected the RA controller to write through RouteAdvertisementsFRRClient")
+	}
+}

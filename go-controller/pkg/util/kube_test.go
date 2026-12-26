@@ -18,6 +18,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	clientsetfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -110,6 +112,44 @@ func TestNewClientset(t *testing.T) {
 				assert.NotNil(t, res)
 			}
 		})
+	}
+}
+
+func TestNewRouteAdvertisementsFRRRestConfig(t *testing.T) {
+	base := &rest.Config{QPS: 50, Burst: 50}
+	raConfig := newRouteAdvertisementsFRRRestConfig(base)
+
+	assert.NotSame(t, base, raConfig)
+	assert.Equal(t, float32(routeAdvertisementsFRRClientQPS), raConfig.QPS)
+	assert.Equal(t, routeAdvertisementsFRRClientBurst, raConfig.Burst)
+	assert.Equal(t, float32(50), base.QPS, "shared config must not be mutated")
+	assert.Equal(t, 50, base.Burst, "shared config must not be mutated")
+}
+
+func TestRouteAdvertisementsFRRClientRateLimit(t *testing.T) {
+	cs, err := NewOVNClientset(&config.KubernetesConfig{
+		APIServer: "https://127.0.0.1:6443",
+		Token:     "testToken",
+		CAData:    []byte(validCACert),
+	})
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	raLimiter := cs.RouteAdvertisementsFRRClient.ApiV1beta1().RESTClient().GetRateLimiter()
+	if assert.NotNil(t, raLimiter) {
+		assert.Equal(t, float32(routeAdvertisementsFRRClientQPS), raLimiter.QPS())
+	}
+
+	otherLimiters := map[string]flowcontrol.RateLimiter{
+		"shared FRR client":           cs.FRRClient.ApiV1beta1().RESTClient().GetRateLimiter(),
+		"route advertisements client": cs.RouteAdvertisementsClient.K8sV1().RESTClient().GetRateLimiter(),
+		"kubernetes client":           cs.KubeClient.Discovery().RESTClient().GetRateLimiter(),
+	}
+	for name, limiter := range otherLimiters {
+		if assert.NotNil(t, limiter, name) {
+			assert.Equal(t, float32(50), limiter.QPS(), name)
+		}
 	}
 }
 

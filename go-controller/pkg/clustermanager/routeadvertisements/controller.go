@@ -195,7 +195,7 @@ func NewController(
 		raLister:        wf.RouteAdvertisementsInformer().Lister(),
 		namespaceLister: wf.NamespaceInformer().Lister(),
 		kubeClient:      ovnClient.KubeClient,
-		frrClient:       ovnClient.FRRClient,
+		frrClient:       ovnClient.RouteAdvertisementsFRRClient,
 		nadClient:       ovnClient.NetworkAttchDefClient,
 		raClient:        ovnClient.RouteAdvertisementsClient,
 		nm:              nm,

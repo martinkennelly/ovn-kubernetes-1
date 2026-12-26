@@ -82,6 +82,10 @@ type OVNClientset struct {
 	NetworkQoSClient          networkqosclientset.Interface
 	UplinkClient              uplinkclientset.Interface
 	VTEPClient                vtepclientset.Interface
+
+	// RouteAdvertisementsFRRClient is a dedicated FRR client for the route
+	// advertisements controller with a higher API rate limit than FRRClient.
+	RouteAdvertisementsFRRClient frrclientset.Interface
 }
 
 // OVNKubeControllerClientset
@@ -138,12 +142,24 @@ type OVNClusterManagerClientset struct {
 	NetworkQoSClient          networkqosclientset.Interface
 	UplinkClient              uplinkclientset.Interface
 	VTEPClient                vtepclientset.Interface
+
+	// RouteAdvertisementsFRRClient is used only by the route advertisements
+	// controller for FRRConfiguration writes.
+	RouteAdvertisementsFRRClient frrclientset.Interface
 }
 
 const (
 	certNamePrefix       = "ovnkube-client"
 	certCommonNamePrefix = "system:ovn-node"
 	certOrganization     = "system:ovn-nodes"
+
+	// routeAdvertisementsFRRClientQPS and routeAdvertisementsFRRClientBurst apply
+	// only to the route advertisements controller's FRRConfiguration client.
+	// During CUDN scale the RA controller creates one FRRConfiguration per
+	// network; the default 50 QPS client-side limiter paces that fan-out to the
+	// apiserver. All other clients keep the shared default limiter.
+	routeAdvertisementsFRRClientQPS   = 200
+	routeAdvertisementsFRRClientBurst = 400
 )
 
 var (
@@ -193,6 +209,8 @@ func (cs *OVNClientset) GetClusterManagerClientset() *OVNClusterManagerClientset
 		NetworkQoSClient:          cs.NetworkQoSClient,
 		UplinkClient:              cs.UplinkClient,
 		VTEPClient:                cs.VTEPClient,
+
+		RouteAdvertisementsFRRClient: cs.RouteAdvertisementsFRRClient,
 	}
 }
 
@@ -495,6 +513,16 @@ func NewOVNClientset(conf *config.KubernetesConfig) (*OVNClientset, error) {
 		return nil, err
 	}
 
+	// The RA controller writes one FRRConfiguration per advertised network.
+	// Give only that client a higher API rate limit; the shared FRR client
+	// used by informers, node, ovnkube-controller, and managed BGP stays at
+	// the default 50 QPS / 50 burst.
+	raFRRConfig := newRouteAdvertisementsFRRRestConfig(kconfig)
+	routeAdvertisementsFRRClient, err := frrclientset.NewForConfig(raFRRConfig)
+	if err != nil {
+		return nil, err
+	}
+
 	networkqosClientset, err := networkqosclientset.NewForConfig(kconfig)
 	if err != nil {
 		return nil, err
@@ -530,7 +558,19 @@ func NewOVNClientset(conf *config.KubernetesConfig) (*OVNClientset, error) {
 		NetworkQoSClient:          networkqosClientset,
 		UplinkClient:              uplinkClientset,
 		VTEPClient:                vtepClientset,
+
+		RouteAdvertisementsFRRClient: routeAdvertisementsFRRClient,
 	}, nil
+}
+
+// newRouteAdvertisementsFRRRestConfig returns a copy of the shared Kubernetes
+// REST config with the RA controller's FRRConfiguration write rate limit. The
+// copy leaves the config used by all other clients unchanged.
+func newRouteAdvertisementsFRRRestConfig(kconfig *rest.Config) *rest.Config {
+	raFRRConfig := rest.CopyConfig(kconfig)
+	raFRRConfig.QPS = routeAdvertisementsFRRClientQPS
+	raFRRConfig.Burst = routeAdvertisementsFRRClientBurst
+	return raFRRConfig
 }
 
 // IsClusterIPSet checks if the service is an headless service or not

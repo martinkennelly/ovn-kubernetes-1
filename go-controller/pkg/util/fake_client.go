@@ -115,6 +115,7 @@ func GetOVNClientset(objects ...runtime.Object) *OVNClientset {
 	// [2] https://github.com/ovn-kubernetes/ovn-kubernetes/commit/434b0590ce8c61ade75edc996b2f7f83d530f840#diff-ae287d8b2b115068905d4b5bf477d0e8cb6586d271fe872ca3b17acc94f21075R140
 	populateTracker(nadClient, nads...)
 
+	frrClient := frrfake.NewSimpleClientset(frrObjects...)
 	return &OVNClientset{
 		KubeClient:                fake.NewSimpleClientset(v1Objects...),
 		ANPClient:                 anpfake.NewSimpleClientset(anpObjects...),
@@ -129,11 +130,13 @@ func GetOVNClientset(objects ...runtime.Object) *OVNClientset {
 		OCPNetworkClient:          ocpnetworkclientfake.NewSimpleClientset(dnsNameResolverObjects...),
 		UserDefinedNetworkClient:  udnfake.NewSimpleClientset(udnObjects...),
 		RouteAdvertisementsClient: routeadvertisementsfake.NewSimpleClientset(raObjects...),
-		FRRClient:                 frrfake.NewSimpleClientset(frrObjects...),
+		FRRClient:                 frrClient,
 		NetworkQoSClient:          networkqosfake.NewSimpleClientset(networkQoSObjects...),
 		NetworkConnectClient:      networkconnectfake.NewSimpleClientset(networkConnectObjects...),
 		UplinkClient:              uplinkfake.NewSimpleClientset(uplinkObjects...),
 		VTEPClient:                vtepfake.NewSimpleClientset(vtepObjects...),
+
+		RouteAdvertisementsFRRClient: frrClient,
 	}
 }
 
