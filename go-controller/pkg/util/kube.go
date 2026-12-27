@@ -84,7 +84,7 @@ type OVNClientset struct {
 	VTEPClient                vtepclientset.Interface
 
 	// RouteAdvertisementsFRRClient is a dedicated FRR client for the route
-	// advertisements controller with a higher API rate limit than FRRClient.
+	// advertisements controller with a guardrail-constrained API rate limit.
 	RouteAdvertisementsFRRClient frrclientset.Interface
 }
 
@@ -157,9 +157,13 @@ const (
 	// only to the route advertisements controller's FRRConfiguration client.
 	// During CUDN scale the RA controller creates one FRRConfiguration per
 	// network; the default 50 QPS client-side limiter paces that fan-out to the
-	// apiserver. All other clients keep the shared default limiter.
-	routeAdvertisementsFRRClientQPS   = 200
-	routeAdvertisementsFRRClientBurst = 400
+	// apiserver. A-107 showed that 200/400 cuts acceptance time by 75% but
+	// raises apiserver request-duration p99 by 58.6%, beyond the 10% guardrail.
+	// Keep the dedicated client at 60/60: the measured write-rate/latency model
+	// predicts about 17% faster acceptance with p99 inside the guardrail. All
+	// other clients keep the shared default limiter.
+	routeAdvertisementsFRRClientQPS   = 60
+	routeAdvertisementsFRRClientBurst = 60
 )
 
 var (
@@ -514,9 +518,9 @@ func NewOVNClientset(conf *config.KubernetesConfig) (*OVNClientset, error) {
 	}
 
 	// The RA controller writes one FRRConfiguration per advertised network.
-	// Give only that client a higher API rate limit; the shared FRR client
-	// used by informers, node, ovnkube-controller, and managed BGP stays at
-	// the default 50 QPS / 50 burst.
+	// Give only that client the guardrail-constrained rate limit; the shared
+	// FRR client used by informers, node, ovnkube-controller, and managed BGP
+	// stays at the default 50 QPS / 50 burst.
 	raFRRConfig := newRouteAdvertisementsFRRRestConfig(kconfig)
 	routeAdvertisementsFRRClient, err := frrclientset.NewForConfig(raFRRConfig)
 	if err != nil {
