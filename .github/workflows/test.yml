@@ -37,7 +37,7 @@ env:
   # owner-scoped remote-TR inport OVN branch. Fork-only; upstream defaults
   # remain unchanged.
   OVN_REPO: https://github.com/martinkennelly/ovn
-  OVN_GITREF: sdn10/a122-owner-scoped-tr-inport
+  OVN_GITREF: a6a35c10bb106fae493546cb2ad55789c8f61b6b
 
 jobs:
   changes:
