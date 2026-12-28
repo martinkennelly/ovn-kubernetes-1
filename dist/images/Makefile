@@ -27,6 +27,9 @@ OVN_FROM := koji
 else
 OVN_FROM := source
 OVN_GITSHA := $(shell git ls-remote "${OVN_REPO}" "${OVN_GITREF}" | sort -k2  -V  |tail -1 | awk '{ print $$1 }')
+ifeq ($(OVN_GITSHA),)
+OVN_GITSHA := $(OVN_GITREF)
+endif
 endif
 GO_VERSION ?= 1.26
 GO_IMAGE = quay.io/projectquay/golang:${GO_VERSION}
