@@ -1,0 +1,429 @@
+name: egressip-diag
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'ci-diag/**'
+permissions:
+  contents: read
+concurrency:
+  group: egressip-diag-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  K8S_VERSION: v1.37.0
+  KIND_CLUSTER_NAME: ovn
+  KIND_INSTALL_INGRESS: true
+  KIND_ALLOW_SYSTEM_WRITES: true
+  ENABLE_COREDUMPS: true
+  # Keep cluster deployment and persistent-IP test selection in sync.
+  OVN_ENABLE_PERSISTENT_IPS: true
+  # This skips tests tagged as Serial for most lanes
+  # Serial tests are run in a dedicated lane
+  PARALLEL: true
+
+  # This must be a directory
+  CI_IMAGE_CACHE: tmp/image_cache/
+  CI_IMAGE_BASE_TAR: image-base.tar
+  CI_IMAGE_PR_TAR: image-pr.tar
+  CI_DIST_IMAGES_OUTPUT: dist/images/_output/
+
+  # A-126 fork integration: build the daemon image with the accepted A-122
+  # owner-scoped remote-TR inport OVN branch. Fork-only; upstream defaults
+  # remain unchanged.
+  OVN_REPO: https://github.com/martinkennelly/ovn
+  OVN_GITREF: a6a35c10bb106fae493546cb2ad55789c8f61b6b
+
+jobs:
+  build:
+    name: Build-PR
+    runs-on: ubuntu-24.04
+    env:
+      PR_IMAGE_FAMILY: fedora
+      PR_IMAGE: ovn-daemonset-fedora:pr
+      PR_IMAGE_TARGET: fedora-image
+      PR_IMAGE_ARTIFACT: test-image-pr
+    steps:
+    # These anchored steps are shared with build-pr-ubuntu below.
+    - &restore_pr_image_cache
+      name: Restore PR image cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ env.CI_IMAGE_CACHE }}
+        key: ${{ github.run_id }}-image-cache-pr-${{ env.PR_IMAGE_FAMILY }}
+
+    - &check_pr_image_build
+      name: Check if PR image build is needed
+      id: is_pr_image_build_needed
+      continue-on-error: true
+      run: |
+        set -x
+        mkdir -p "${CI_DIST_IMAGES_OUTPUT}"
+        if [ -f "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}.gz" ]; then
+            cp "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}.gz" "${CI_DIST_IMAGES_OUTPUT}/${CI_IMAGE_PR_TAR}.gz"
+            gunzip "${CI_DIST_IMAGES_OUTPUT}/${CI_IMAGE_PR_TAR}.gz"
+            echo "PR_IMAGE_RESTORED=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    # only run the following steps if the PR image was not found in the cache
+    - &checkout_pr_image_source
+      name: Check out code into the Go module directory - from current pr branch
+      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+      uses: actions/checkout@v6
+
+    - &setup_pr_image_go
+      name: Set up Go
+      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+      uses: ./.github/actions/setup-go
+      id: go
+
+    - name: Build - from current pr branch
+      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+      run: |
+        set -x
+        pushd go-controller
+           # exit early if there are formatting, go mod / vendor, or license tree issues
+           make gofmt CONTAINER_RUNNABLE=1
+           make verify-go-mod-vendor
+           make verify-third-party-licenses
+           make
+           make windows
+        popd
+
+    - &build_pr_image
+      name: Build PR image - from current pr branch
+      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+      run: |
+        pushd dist/images
+          make IMAGE="${PR_IMAGE}" \
+            OVN_REPO="${OVN_REPO}" \
+            OVN_GITREF="${OVN_GITREF}" \
+            "${PR_IMAGE_TARGET}"
+          mkdir -p _output
+          docker save "${PR_IMAGE}" -o "_output/${CI_IMAGE_PR_TAR}"
+        popd
+
+    - &cache_pr_image
+      name: Cache PR image
+      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+      continue-on-error: true
+      run: |
+        set -x
+        mkdir -p "${CI_IMAGE_CACHE}"
+        rm -f "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}" "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}.gz"
+        cp "${CI_DIST_IMAGES_OUTPUT}/${CI_IMAGE_PR_TAR}" "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}"
+        gzip -f "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}"
+
+    # run the following if none of the previous steps failed
+    - &upload_pr_image
+      name: Upload PR image
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.PR_IMAGE_ARTIFACT }}
+        path: ${{ env.CI_DIST_IMAGES_OUTPUT }}/${{ env.CI_IMAGE_PR_TAR }}
+
+  e2e:
+    name: e2e
+    runs-on: ubuntu-24.04
+    # 30 mins for kind, 180 mins for control-plane tests, 10 minutes for all other steps
+    timeout-minutes: 220
+    strategy:
+      fail-fast: false
+      matrix:
+        # Valid options are:
+        # target: ["shard-conformance", "no-uplink", "control-plane", "multi-homing", "node-ip-mac-migration",
+        #          "external-gateway", "kv-live-migration", "network-segmentation",
+        #          "network-segmentation-dynamic", "bgp", "bgp-no-overlay", "bgp-no-overlay-dynamic", "bgp-loose-isolation",
+        #          "evpn", "traffic-flow-test-only", "tools", "serial"]
+        #         shard-conformance: hybrid-overlay = multicast-enable = emptylb-enable = false
+        #         control-plane: hybrid-overlay = multicast-enable = emptylb-enable = true
+        #         targets ending in "-dynamic" run with dynamic UDN allocation enabled
+        # gateway-mode: ["local", "shared"]
+        # ipfamily: ["ipv4", "ipv6", "dualstack"]
+        # disable-snat-multiple-gws: ["noSnatGW", "snatGW"]
+        # second-bridge: ["2br", "1br"]
+        # cni-mode: ["privileged", "unprivileged"]
+        # num-workers : "<integer value>"
+        # forwarding : ["", "disable-forwarding"]
+        # dns-name-resolver : ["", "enable-dns-name-resolver"]
+        # network-segmentation : ["", "enable-network-segmentation"]
+        # observability : ["", "enable-observability"]
+        # traffic-flow-tests : "<tests range. i.e. 1-24>"
+        include:
+          - {"target": "network-segmentation", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "forwarding": "disable-forwarding", "observability": "enable-observability"}
+    needs: [ build ]
+    env:
+      JOB_NAME: "${{ matrix.target }}-${{ matrix.gateway-mode }}-${{ matrix.ipfamily }}-${{ matrix.disable-snat-multiple-gws }}-${{ matrix.second-bridge }}-${{ matrix.cni-mode }}-${{ matrix.image_family || 'fedora' }}"
+      OVN_HYBRID_OVERLAY_ENABLE: ${{ matrix.target == 'control-plane' && (matrix.ipfamily == 'ipv4' || matrix.ipfamily == 'dualstack' ) }}
+      OVN_MULTICAST_ENABLE:  "${{ matrix.target == 'control-plane' || startsWith(matrix.target, 'network-segmentation') || startsWith(matrix.target, 'bgp') }}"
+      OVN_EMPTY_LB_EVENTS: "${{ matrix.target == 'control-plane' || startsWith(matrix.target, 'bgp') }}"
+      OVN_IMAGE_FAMILY: "${{ matrix.image_family || 'fedora' }}"
+      OVN_IMAGE: "${{ matrix.image_family == 'ubuntu' && 'ovn-daemonset-ubuntu:pr' || 'ovn-daemonset-fedora:pr' }}"
+      CI_E2E_IMAGE_ARTIFACT: "${{ matrix.image_family == 'ubuntu' && 'test-image-pr-ubuntu' || 'test-image-pr' }}"
+      CI_E2E_IMAGE_TAR: "${{ matrix.image_family == 'ubuntu' && 'image-pr-ubuntu.tar' || 'image-pr.tar' }}"
+      OVN_DISABLE_SNAT_MULTIPLE_GWS: "${{ matrix.disable-snat-multiple-gws == 'noSnatGW' }}"
+      KIND_INSTALL_METALLB: "${{ matrix.target == 'control-plane' || startsWith(matrix.target, 'network-segmentation') }}"
+      OVN_GATEWAY_MODE: "${{ matrix.gateway-mode }}"
+      OVN_DUMMY_GATEWAY_BRIDGE: "${{ matrix.target == 'no-uplink' }}"
+      OVN_SECOND_BRIDGE: "${{ matrix.second-bridge == '2br' }}"
+      ENABLE_MULTI_NET: "${{ matrix.target == 'multi-homing' || matrix.target == 'kv-live-migration' || startsWith(matrix.target, 'network-segmentation') || matrix.target == 'tools' || matrix.target == 'traffic-flow-test-only' || matrix.routeadvertisements != '' }}"
+      ENABLE_NETWORK_SEGMENTATION: "${{ startsWith(matrix.target, 'network-segmentation') || matrix.network-segmentation == 'enable-network-segmentation' }}"
+      DISABLE_UDN_ARP_NDP_FLOOD: "${{ matrix.disable-udn-arp-ndp-flood }}"
+      PLATFORM_IPV4_SUPPORT: "${{ matrix.ipfamily == 'ipv4' || matrix.ipfamily == 'dualstack' }}"
+      PLATFORM_IPV6_SUPPORT: "${{ matrix.ipfamily == 'ipv6' || matrix.ipfamily == 'dualstack' }}"
+      KIND_LOCAL_REGISTRY: "${{ matrix.local-kind-registry == 'true' }}"
+      KIND_INSTALL_KUBEVIRT: "${{ matrix.target == 'kv-live-migration' }}"
+      # the DHCP IPAM e2e needs the dhcp CNI plugin binary on every node for
+      # the regular-pod delegation path (contrib/kind-common.sh install_plugins)
+      KIND_INSTALL_PLUGINS: "${{ matrix.target == 'kv-live-migration' }}"
+      KIND_NUM_WORKER: "${{ matrix.num-workers }}"
+      OVN_DISABLE_FORWARDING: "${{ matrix.forwarding == 'disable-forwarding' }}"
+      OVN_ENABLE_DNSNAMERESOLVER: "${{ matrix.dns-name-resolver == 'enable-dns-name-resolver' }}"
+      OVN_OBSERV_ENABLE: "${{ matrix.observability == 'enable-observability' }}"
+      OVN_NETWORK_QOS_ENABLE: "${{ matrix.target == 'control-plane' || matrix.target == 'kv-live-migration' }}"
+      TRAFFIC_FLOW_TESTS: "${{ matrix.traffic-flow-tests }}"
+      ENABLE_ROUTE_ADVERTISEMENTS: "${{ matrix.routeadvertisements != '' }}"
+      ENABLE_EVPN: "${{ matrix.target == 'evpn' || matrix.evpn == 'enable-evpn' }}"
+      ADVERTISE_DEFAULT_NETWORK:  "${{ matrix.routeadvertisements == 'advertise-default' }}"
+      ENABLE_NETWORK_CONNECT: "${{ startsWith(matrix.target, 'network-segmentation') }}"
+      ENABLE_UPLINK: "${{ startsWith(matrix.target, 'network-segmentation') || matrix.network-segmentation == 'enable-network-segmentation' }}"
+      ENABLE_PRE_CONF_UDN_ADDR: "${{ startsWith(matrix.target, 'network-segmentation') || matrix.network-segmentation == 'enable-network-segmentation' }}"
+      ADVERTISED_UDN_ISOLATION_MODE: "${{ matrix.advertised-udn-isolation-mode }}"
+      # Managed BGP tests change the shared template and must run serially.
+      # The network-segmentation ARP/NDP flood lane is the only CI coverage of
+      # the Serial MAC binding mirroring specs, so it runs serially.
+      # bgp-no-overlay-dynamic sets the same flag only for NodePort coverage.
+      # Compared against 'true' rather than negated: any non-empty string, "false"
+      # included, is truthy in a GitHub expression.
+      PARALLEL: "${{ matrix.target != 'serial' && matrix.target != 'bgp-managed' && (matrix.target == 'bgp-no-overlay-dynamic' || matrix.disable-udn-arp-ndp-flood != 'true') }}"
+      OVN_UNPRIVILEGED_MODE: "${{ matrix.cni-mode == 'unprivileged' }}"
+      MULTI_POD_SUBNET: true
+      DYNAMIC_UDN_ALLOCATION: "${{ endsWith(matrix.target, '-dynamic') }}"
+      ENABLE_NO_OVERLAY: "${{ matrix.no-overlay != '' }}"
+      ENABLE_NO_OVERLAY_OUTBOUND_SNAT: "${{ matrix.no-overlay == 'snat-enabled' || matrix.no-overlay == 'managed' }}"
+      ENABLE_NO_OVERLAY_MANAGED_ROUTING: "${{ matrix.no-overlay == 'managed' }}"
+    steps:
+    - name: Verify selected image build
+      env:
+        BUILD_RESULT: ${{ needs.build.result }}
+      run: test "${BUILD_RESULT}" = "success"
+
+    - name: Check out code into the Go module directory
+      uses: actions/checkout@v6
+
+    - name: Install VRF kernel module
+      run: |
+        set -x
+        # Newer Ubuntu kernels ship vrf in linux-modules and have no
+        # linux-modules-extra package, so only install it when needed.
+        if ! sudo modprobe vrf; then
+          sudo apt update
+          sudo apt-get install linux-modules-extra-$(uname -r) -y
+          sudo modprobe vrf
+        fi
+
+    - name: Free up disk space
+      uses: ./.github/actions/free-disk-space
+
+    - name: Setup /mnt/runner directory
+      run: |
+        sudo mkdir -pv /mnt/runner
+        sudo chown runner:runner /mnt/runner
+
+    - name: Setup /mnt/docker-data as docker storage
+      run: |
+        sudo mkdir -pv /mnt/docker-data
+        sudo systemctl stop docker.socket docker
+        [ -s "/etc/docker/daemon.json" ] && {
+          cat "/etc/docker/daemon.json" | jq '. + {"data-root": "/mnt/docker-data"}' | sudo tee /etc/docker/daemon.$$
+        } || {
+          echo '{"data-root": "/mnt/docker-data"}' | sudo tee /etc/docker/daemon.$$
+        }
+        sudo mv -f /etc/docker/daemon.$$ /etc/docker/daemon.json
+        sudo systemctl start docker docker.socket
+        docker system info
+
+    - name: Set up Go
+      uses: ./.github/actions/setup-go
+      id: go
+
+    - name: Set up environment
+      run: |
+        export GOPATH=$(go env GOPATH)
+        echo "GOPATH=$GOPATH" >> $GITHUB_ENV
+        echo "$GOPATH/bin" >> $GITHUB_PATH
+        if [ $OVN_SECOND_BRIDGE == "true" ]; then
+          # must be "greater" lexigraphically than network "kind", therefore external gateway is named xgw
+          echo OVN_TEST_EX_GW_NETWORK=xgw >> $GITHUB_ENV
+          echo OVN_ENABLE_EX_GW_NETWORK_BRIDGE=true >> $GITHUB_ENV
+        fi
+        if [ "$ADVERTISE_DEFAULT_NETWORK" == "true" ]; then
+          echo "ADVERTISE_DEFAULT_NETWORK=true" >> $GITHUB_ENV
+
+          # Use proper variable declaration with default values
+          if [ $MULTI_POD_SUBNET == "true" ]; then
+            NET_CIDR_IPV4=${NET_CIDR_IPV4:-10.243.0.0/23,10.244.0.0/16}
+            NET_CIDR_IPV6=${NET_CIDR_IPV6:-fd00:10:243::/63,fd00:10:244::/48}
+          else
+            NET_CIDR_IPV4=${NET_CIDR_IPV4:-10.244.0.0/16}
+            NET_CIDR_IPV6=${NET_CIDR_IPV6:-fd00:10:244::/48}
+          fi
+          sudo ip a
+          sudo ip r
+
+          # Add masquerade rules for both IPv4 and IPv6 networks
+          echo "Adding masquerade rule for $NET_CIDR_IPV4"
+          IFS=',' read -r -a ELEMENTS <<< "$NET_CIDR_IPV4"
+          for element in "${ELEMENTS[@]}"; do
+            sudo iptables -t nat -A POSTROUTING -s $element -o eth0 -j MASQUERADE
+          done
+
+          echo "Adding masquerade rule for $NET_CIDR_IPV6"
+          IFS=',' read -r -a ELEMENTS <<< "$NET_CIDR_IPV6"
+          for element in "${ELEMENTS[@]}"; do
+            sudo ip6tables -t nat -A POSTROUTING -s $element -o eth0 -j MASQUERADE
+          done
+
+          # Verify the rules were added
+          echo "IPv4 POSTROUTING rules:"
+          sudo iptables -t nat -L POSTROUTING -v
+
+          echo "IPv6 POSTROUTING rules:"
+          sudo ip6tables -t nat -L POSTROUTING -v
+        fi
+
+    - name: Disable ufw
+      # For IPv6 and Dualstack, ufw (Uncomplicated Firewall) should be disabled.
+      # Not needed for KIND deployments, so just disable all the time.
+      run: |
+        sudo ufw disable
+
+    - name: Download selected PR image
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ env.CI_E2E_IMAGE_ARTIFACT }}
+
+    - name: Disable containerd image store
+      # Workaround for https://github.com/kubernetes-sigs/kind/issues/3795
+      run: |
+        sudo mkdir -p /etc/docker
+        docker --version || true
+        containerd --version || true
+        [ -s "/etc/docker/daemon.json" ] && {
+          cat "/etc/docker/daemon.json" | jq '. + {"features":{"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.$$
+        } || {
+          echo '{"features":{"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.$$
+        }
+        sudo mv -f /etc/docker/daemon.$$ /etc/docker/daemon.json
+        sudo systemctl restart docker
+
+    - name: Load docker image
+      run: |
+        docker load --input ${CI_E2E_IMAGE_TAR} && rm -rf ${CI_E2E_IMAGE_TAR}
+        docker images || true
+
+    - name: kind setup
+      timeout-minutes: 30
+      run: |
+        make -C test install-kind
+
+    - name: Enable controller debug logging
+      timeout-minutes: 5
+      run: |
+        kubectl -n ovn-kubernetes set env daemonset/ovnkube-node OVNKUBE_LOGLEVEL=5
+        kubectl -n ovn-kubernetes rollout status daemonset/ovnkube-node --timeout=180s
+        kubectl -n ovn-kubernetes set env deployment/ovnkube-control-plane OVNKUBE_LOGLEVEL=5
+        kubectl -n ovn-kubernetes rollout status deployment/ovnkube-control-plane --timeout=180s
+
+    - name: traffic-flow-tests setup
+      timeout-minutes: 5
+      if: env.TRAFFIC_FLOW_TESTS != ''
+      run: make -C test traffic-flow-tests WHAT="setup"
+
+    - name: Diagnostic state before test
+      run: |
+        set -x
+        mkdir -p /tmp/diag
+        kubectl get nodes -o wide > /tmp/diag/nodes.txt 2>&1 || true
+        kubectl get pods -A -o wide > /tmp/diag/pods.txt 2>&1 || true
+        kubectl get routeadvertisements -A -o yaml > /tmp/diag/ra.yaml 2>&1 || true
+        kubectl get frrconfigurations -A -o yaml > /tmp/diag/frrconfig.yaml 2>&1 || true
+        kubectl get frrnodestates -A -o yaml > /tmp/diag/frrnodestate.yaml 2>&1 || true
+        for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+          echo "===== $node ====="
+          docker exec "$node" ip route || true
+          docker exec "$node" ip -6 route || true
+          docker exec "$node" iptables -t nat -L POSTROUTING -v -n || true
+        done > /tmp/diag/node-network.txt 2>&1 || true
+
+    - name: Run focused primary-UDN EgressIP test
+      timeout-minutes: 20
+      run: |
+        make -C test control-plane WHAT="Network Segmentation IPv4 L2 role primary.*Should validate the egress IP SNAT functionality for stateful-sets" E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/egressip"
+
+    - name: Diagnostic state after test
+      if: always()
+      run: |
+        set -x
+        kubectl get routeadvertisements -A -o yaml > /tmp/diag/ra-after.yaml 2>&1 || true
+        kubectl get frrconfigurations -A -o yaml > /tmp/diag/frrconfig-after.yaml 2>&1 || true
+        kubectl get frrnodestates -A -o yaml > /tmp/diag/frrnodestate-after.yaml 2>&1 || true
+        kubectl get pods -A -o wide > /tmp/diag/pods-after.txt 2>&1 || true
+        kubectl get egressips -A -o yaml > /tmp/diag/egressips-after.yaml 2>&1 || true
+        kubectl get clusteruserdefinednetworks -A -o yaml > /tmp/diag/cudns-after.yaml 2>&1 || true
+        for pod in $(kubectl -n ovn-kubernetes get pods -o name | grep ovnkube-node); do
+          name=${pod#pod/}
+          kubectl -n ovn-kubernetes logs "$pod" -c ovnkube-controller --since=30m > "/tmp/diag/${name}.log" 2>&1 || true
+        done
+        grep -hE 'Adding egress IP pod|logical port cache update|egress IP.*(fail|error)|egressIP.*(fail|error)|network .*not ready|add event received for Pod|failed to.*egress' /tmp/diag/ovnkube-node-*.log 2>/dev/null | tail -500 > /tmp/diag/egressip-relevant.log || true
+        cat /tmp/diag/egressip-relevant.log
+        for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+          echo "===== $node ====="
+          docker exec "$node" ip route || true
+          docker exec "$node" ip -6 route || true
+          docker exec "$node" ovn-nbctl show || true
+        done > /tmp/diag/node-network-after.txt 2>&1 || true
+
+    - name: Upload diagnostic state
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: diag-${{ github.run_id }}-${{ github.run_attempt }}
+        path: /tmp/diag/**
+        if-no-files-found: ignore
+
+    - name: Upload E2E JUnit reports
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: junit-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+        path: test/_artifacts/junit/**/junit*.xml
+        if-no-files-found: ignore
+
+    - name: Export kind logs
+      if: always()
+      run: |
+        ./contrib/export-kind-logs.sh
+        if [ -n "${TRAFFIC_FLOW_TESTS}" ]; then
+            mv -v /tmp/{,kind/logs/}traffic_flow_test_result.json ||:
+        fi
+
+    - name: Upload kind logs
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: kind-logs-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ strategy.job-index }}
+        path: /tmp/kind/logs
+
+    - name: Upload coredumps for post-processing
+      if: failure()
+      continue-on-error: true
+      timeout-minutes: 5
+      uses: actions/upload-artifact@v7
+      with:
+        name: coredumps-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ strategy.job-index }}
+        path: /tmp/kind/logs/coredumps
+        if-no-files-found: ignore
+        retention-days: 1
+

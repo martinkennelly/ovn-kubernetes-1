@@ -744,7 +744,8 @@ func (bnc *BaseNetworkController) WatchPods() error {
 		return nil
 	}
 
-	if !bnc.IsDefault() && bnc.PodEvents != nil {
+	// CI diagnostic: force the pre-shared-distributor direct pod watch.
+	if false && !bnc.IsDefault() && bnc.PodEvents != nil {
 		unregister, err := bnc.retryPods.WatchWith(context.Background(), bnc.GetNetworkName(), bnc.PodEvents.Register)
 		if err != nil {
 			return err
