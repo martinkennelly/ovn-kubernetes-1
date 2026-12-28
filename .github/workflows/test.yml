@@ -33,9 +33,11 @@ env:
   CI_IMAGE_PR_TAR: image-pr.tar
   CI_DIST_IMAGES_OUTPUT: dist/images/_output/
 
-  # To run CI over custom OVN
-  # OVN_REPO: https://github.com/ovn-org/ovn
-  # OVN_GITREF: main
+  # A-126 fork integration: build the daemon image with the accepted A-122
+  # owner-scoped remote-TR inport OVN branch. Fork-only; upstream defaults
+  # remain unchanged.
+  OVN_REPO: https://github.com/martinkennelly/ovn
+  OVN_GITREF: sdn10/a122-owner-scoped-tr-inport
 
 jobs:
   changes:
