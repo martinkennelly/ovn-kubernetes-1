@@ -1,6 +1,9 @@
 name: ci-diag
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'ci-diag/**'
 permissions:
   contents: read
 concurrency:
