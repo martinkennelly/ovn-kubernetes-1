@@ -1664,11 +1664,14 @@ get_kubevirt_release_url() {
 }
 
 readonly FRR_K8S_VERSION=v0.0.0-20260603082256-b43efcb206be
-FRR_K8S_REPO=${FRR_K8S_REPO:-https://github.com/metallb/frr-k8s}
-FRR_K8S_GIT_REF=${FRR_K8S_GIT_REF:-b43efcb206be}
+readonly FRR_K8S_DEFAULT_REPO=https://github.com/metallb/frr-k8s
+readonly FRR_K8S_DEFAULT_GIT_REF=b43efcb206be
+FRR_K8S_REPO=${FRR_K8S_REPO:-${FRR_K8S_DEFAULT_REPO}}
+FRR_K8S_GIT_REF=${FRR_K8S_GIT_REF:-${FRR_K8S_DEFAULT_GIT_REF}}
 readonly FRR_K8S_REPO FRR_K8S_GIT_REF
 readonly FRR_K8S_OVNK_BGP_PATCH="${DIR}/frr-k8s/patches/0001-Improvements-to-the-demo.patch"
 readonly FRR_K8S_UPSTREAM_FRR_IMAGE=quay.io/frrouting/frr:10.4.3
+readonly FRR_K8S_UPSTREAM_IMAGE=quay.io/metallb/frr-k8s:main
 readonly FRR_DEPLOYED_IMAGE=quay.io/frrouting/frr:10.6.2
 # Override to test newer FRR builds in the in-cluster frr-k8s daemonset
 # without changing the pinned frr-k8s release.
@@ -1903,6 +1906,72 @@ install_frr_k8s_crds() {
   kubectl apply -f "${FRR_TMP_DIR}"/frr-k8s/config/crd/bases/
 }
 
+install_frr_k8s_image() {
+  local frr_yaml="$1"
+
+  # The pinned source and its published image are a matched pair. A source
+  # override must also replace the controller/helper image, otherwise the
+  # manifest can reference files that only exist in the overridden source.
+  if [ "${FRR_K8S_REPO}" = "${FRR_K8S_DEFAULT_REPO}" ] &&
+     [ "${FRR_K8S_GIT_REF}" = "${FRR_K8S_DEFAULT_GIT_REF}" ]; then
+    return
+  fi
+
+  local frr_k8s_commit
+  frr_k8s_commit=$(git -C "${FRR_TMP_DIR}/frr-k8s" rev-parse HEAD) || {
+    echo "Failed to resolve the frr-k8s source revision" >&2
+    exit 1
+  }
+
+  local frr_k8s_image
+  if [ "${KIND_LOCAL_REGISTRY}" = true ]; then
+    frr_k8s_image="localhost:${KIND_LOCAL_REGISTRY_PORT}/frr-k8s:${frr_k8s_commit}"
+  else
+    frr_k8s_image="localhost/frr-k8s:${frr_k8s_commit}"
+  fi
+
+  local manifest_frr_k8s_images
+  manifest_frr_k8s_images=$(grep -o 'quay.io/metallb/frr-k8s:[^[:space:]]*' "${frr_yaml}" | sort -u) || true
+  if [ "${manifest_frr_k8s_images}" != "${FRR_K8S_UPSTREAM_IMAGE}" ]; then
+    echo "Expected every frr-k8s image in ${frr_yaml} to be" \
+      "${FRR_K8S_UPSTREAM_IMAGE}; found: ${manifest_frr_k8s_images:-none}" >&2
+    exit 1
+  fi
+
+  echo "Building frr-k8s image ${frr_k8s_image} from ${FRR_K8S_REPO}@${frr_k8s_commit}"
+  ${OCI_BIN} build -t "${frr_k8s_image}" \
+    --build-arg GIT_COMMIT="${frr_k8s_commit}" \
+    --build-arg GIT_BRANCH="${FRR_K8S_GIT_REF}" \
+    "${FRR_TMP_DIR}/frr-k8s" || {
+      echo "Failed to build frr-k8s image from ${FRR_K8S_REPO}@${frr_k8s_commit}" >&2
+      exit 1
+    }
+
+  if [ "${KIND_LOCAL_REGISTRY}" = true ]; then
+    local push_args=""
+    if [ "${OCI_BIN}" = podman ]; then
+      push_args="--tls-verify=false"
+    fi
+    echo "Pushing built frr-k8s image to the local registry"
+    ${OCI_BIN} push ${push_args} "${frr_k8s_image}" || {
+      echo "Failed to push frr-k8s image ${frr_k8s_image}" >&2
+      exit 1
+    }
+  else
+    install_image "${frr_k8s_image}"
+  fi
+
+  replace_in_file_or_exit \
+    "${frr_yaml}" \
+    "${FRR_K8S_UPSTREAM_IMAGE}" \
+    "${frr_k8s_image}"
+
+  if grep -A1 -F "image: ${frr_k8s_image}" "${frr_yaml}" | grep -q 'imagePullPolicy: Always'; then
+    echo "The overridden frr-k8s image must not use imagePullPolicy: Always" >&2
+    exit 1
+  fi
+}
+
 install_frr_k8s() {
   echo "Installing frr-k8s ..."
   clone_frr
@@ -1954,6 +2023,8 @@ install_frr_k8s() {
       "$manifest_frr_images" \
       "${FRR_K8S_FRR_IMAGE}"
   fi
+
+  install_frr_k8s_image "${frr_yaml}"
 
   # The manifest starts bgpd with '-p 0', which disables its listening socket.
   # Enable the standard BGP port instead: no-overlay networks with managed
