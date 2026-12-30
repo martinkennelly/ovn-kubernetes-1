@@ -445,8 +445,13 @@ func (c *Controller) ensureBaseFRRConfiguration(ctx context.Context) error {
 	})
 
 	desiredSpec := frrtypes.FRRConfigurationSpec{
-		// Empty NodeSelector means it applies as a base for all nodes by RouteAdvertisements controller
-		NodeSelector: metav1.LabelSelector{},
+		// This is a template for the RouteAdvertisements controller, not a
+		// configuration for FRR-K8s to apply. The selector matches no nodes:
+		// FRR-K8s would reject the full-mesh neighbor list on the node whose
+		// own address it contains.
+		NodeSelector: metav1.LabelSelector{
+			MatchLabels: map[string]string{types.ManagedBGPTemplateLabel: "true"},
+		},
 		BGP: frrtypes.BGPConfig{
 			Routers: []frrtypes.Router{
 				{

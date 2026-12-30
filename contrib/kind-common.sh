@@ -1664,7 +1664,9 @@ get_kubevirt_release_url() {
 }
 
 readonly FRR_K8S_VERSION=v0.0.0-20260603082256-b43efcb206be
-readonly FRR_K8S_GIT_REF=b43efcb206be
+FRR_K8S_REPO=${FRR_K8S_REPO:-https://github.com/metallb/frr-k8s}
+FRR_K8S_GIT_REF=${FRR_K8S_GIT_REF:-b43efcb206be}
+readonly FRR_K8S_REPO FRR_K8S_GIT_REF
 readonly FRR_K8S_OVNK_BGP_PATCH="${DIR}/frr-k8s/patches/0001-Improvements-to-the-demo.patch"
 readonly FRR_K8S_UPSTREAM_FRR_IMAGE=quay.io/frrouting/frr:10.4.3
 readonly FRR_DEPLOYED_IMAGE=quay.io/frrouting/frr:10.6.2
@@ -1677,9 +1679,16 @@ clone_frr() {
   [ -d "$FRR_TMP_DIR" ] || {
     mkdir -p "$FRR_TMP_DIR" && trap 'rm -rf $FRR_TMP_DIR' EXIT
     pushd "$FRR_TMP_DIR" || exit 1
-    git clone --no-tags --single-branch --branch main https://github.com/metallb/frr-k8s
+    git clone --no-tags "${FRR_K8S_REPO}" frr-k8s
     pushd frr-k8s
-    git checkout --detach "$FRR_K8S_GIT_REF"
+    if git rev-parse --verify --quiet "${FRR_K8S_GIT_REF}^{commit}" >/dev/null; then
+      git checkout --detach "$FRR_K8S_GIT_REF"
+    else
+      # A branch name is only a remote-tracking ref after clone. Fetching it
+      # avoids checkout --guess turning --detach into a tracking-branch create.
+      git fetch origin "$FRR_K8S_GIT_REF"
+      git checkout --detach FETCH_HEAD
+    fi
     popd
 
     pushd frr-k8s

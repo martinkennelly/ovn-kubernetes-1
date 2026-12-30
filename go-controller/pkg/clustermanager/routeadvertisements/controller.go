@@ -204,9 +204,7 @@ func NewController(
 	c.pendingFRR = newPendingWrites(wf.FRRConfigurationsInformer().Informer().GetStore())
 	c.pendingNAD = newPendingWrites(wf.NADInformer().Informer().GetStore())
 	c.pendingRA = newPendingWrites(wf.RouteAdvertisementsInformer().Informer().GetStore())
-	if config.OVNKubernetesFeature.EnableFRRConfigurationAggregation {
-		c.aggregate = c.newAggregateController()
-	}
+	c.aggregate = c.newAggregateController()
 	if util.IsUplinkEnabled() {
 		c.uplinkStateLister = wf.UplinkStateInformer().Lister()
 	}
@@ -301,17 +299,6 @@ func NewController(
 
 func (c *Controller) Start() error {
 	defer klog.Infof("Cluster manager routeadvertisements started")
-	// The persisted opt-in survives a cluster-manager rollout after the
-	// benchmark or installer removes its transient activation settings.
-	if c.aggregate == nil {
-		state, err := c.migrationState(context.Background())
-		if err != nil && !apierrors.IsForbidden(err) {
-			return fmt.Errorf("read FRR aggregation mode: %w", err)
-		}
-		if err == nil && state != nil {
-			c.aggregate = c.newAggregateController()
-		}
-	}
 	// reconcile when a network goes active or inactive on a node: some of
 	// these changes, like a network going active again during the deletion
 	// grace period, update no object we watch
@@ -957,9 +944,13 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		}
 		var template *frrTemplate
 		var usable bool
+		managedTemplate := isManagedBGPTemplate(frrConfig)
 		for _, node := range nodes {
 			networks := nodeToNetworks[node.Name]
-			if len(networks) == 0 || !nodeSelector.Matches(labels.Set(node.Labels)) {
+			if len(networks) == 0 {
+				continue
+			}
+			if !managedTemplate && !nodeSelector.Matches(labels.Set(node.Labels)) {
 				continue
 			}
 			if template == nil {
@@ -2852,6 +2843,15 @@ func (c *Controller) onRADelete(_ *ratypes.RouteAdvertisements) {
 	if util.IsEVPNEnabled() {
 		c.raController.ReconcileAll()
 	}
+}
+
+// isManagedBGPTemplate identifies the shared managed full-mesh
+// FRRConfiguration. Its node selector intentionally matches no nodes so
+// FRR-K8s does not apply the full mesh (including the local node as a
+// neighbor) directly. The route advertisements controller still uses it as a
+// template for every node selected by the managed RouteAdvertisement.
+func isManagedBGPTemplate(cfg *frrtypes.FRRConfiguration) bool {
+	return cfg.Name == types.ManagedBGPConfigurationName && cfg.Namespace == config.ManagedBGP.FRRNamespace
 }
 
 func raSelectionChanged(oldObj, newObj *ratypes.RouteAdvertisements) bool {

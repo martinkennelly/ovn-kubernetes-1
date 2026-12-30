@@ -9,6 +9,12 @@ const (
 	// ManagedBGPConfigurationName identifies the shared full-mesh BGP template.
 	ManagedBGPConfigurationName = "ovnk-managed-bgp"
 
+	// ManagedBGPTemplateLabel is used as the node-selector key of the shared
+	// full-mesh FRRConfiguration. No node carries this label, so FRR-K8s does
+	// not apply the template directly; the route advertisements controller
+	// renders per-node configurations from it instead.
+	ManagedBGPTemplateLabel = "k8s.ovn.org/managed-bgp-template"
+
 	// Default network name
 	DefaultNetworkName           = "default"
 	DefaultNetworkControllerName = "default-network-controller"

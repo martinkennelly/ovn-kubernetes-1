@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
+	"golang.org/x/sync/errgroup"
+
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +36,8 @@ const (
 	migrationRetiring    = "retiring"
 	migrationRetired     = "retired"
 	kwokNodeLabel        = "kwok.x-k8s.io/node"
+	// Maximum concurrent legacy FRRConfiguration deletes within one group.
+	legacyDeleteWorkers = 4
 )
 
 func legacyAggregateKey(cfg *frrtypes.FRRConfiguration) (aggregateKey, bool) {
@@ -187,21 +191,32 @@ func (c *Controller) reloadAcknowledged(ctx context.Context, nodeName string, cu
 }
 
 func (c *Controller) withdrawLegacyAggregateInputs(ctx context.Context, legacy []*frrtypes.FRRConfiguration, inputs uint64) error {
-	var errs []error
-	for _, cfg := range legacy {
-		if c.aggregateInputs.Load() != inputs {
-			return fmt.Errorf("node or network inputs changed during legacy cleanup")
-		}
-		if cfg.Labels[types.OvnRouteAdvertisementsKey] == "" {
-			return fmt.Errorf("refusing to retire FRRConfiguration %s/%s without RA ownership", cfg.Namespace, cfg.Name)
-		}
-		err := c.frrClient.ApiV1beta1().FRRConfigurations(cfg.Namespace).Delete(ctx, cfg.Name, metav1.DeleteOptions{
-			Preconditions: &metav1.Preconditions{UID: ptr.To(cfg.UID), ResourceVersion: ptr.To(cfg.ResourceVersion)},
+	errs := make([]error, len(legacy))
+	var g errgroup.Group
+	g.SetLimit(legacyDeleteWorkers)
+	for i, cfg := range legacy {
+		g.Go(func() error {
+			if c.aggregateInputs.Load() != inputs {
+				errs[i] = fmt.Errorf("node or network inputs changed during legacy cleanup")
+				return nil
+			}
+			if cfg.Labels[types.OvnRouteAdvertisementsKey] == "" {
+				errs[i] = fmt.Errorf("refusing to retire FRRConfiguration %s/%s without RA ownership", cfg.Namespace, cfg.Name)
+				return nil
+			}
+			err := c.frrClient.ApiV1beta1().FRRConfigurations(cfg.Namespace).Delete(ctx, cfg.Name, metav1.DeleteOptions{
+				Preconditions: &metav1.Preconditions{UID: ptr.To(cfg.UID), ResourceVersion: ptr.To(cfg.ResourceVersion)},
+			})
+			if err != nil && !apierrors.IsNotFound(err) {
+				errs[i] = fmt.Errorf("retire legacy FRRConfiguration %s/%s: %w", cfg.Namespace, cfg.Name, err)
+			}
+			return nil
 		})
-		if err != nil && !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("retire legacy FRRConfiguration %s/%s: %w", cfg.Namespace, cfg.Name, err))
-		}
 	}
+	// Wait for every independent delete before returning so retired/complete
+	// cannot advance while any delete is pending. Per-index collection keeps
+	// the joined error deterministic and preserves every failure.
+	_ = g.Wait()
 	return errors.Join(errs...)
 }
 

@@ -185,6 +185,10 @@ var _ = ginkgo.Describe("Managed BGP Controller", func() {
 			baseConfig, err := getBaseFRRConfig(frrFakeClient)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(baseConfig.Labels).To(gomega.HaveKeyWithValue(managedNetworkLabel, ""))
+			// The base is a template only: its selector must not match the
+			// nodes, otherwise FRR-K8s would apply the full mesh directly.
+			gomega.Expect(baseConfig.Spec.NodeSelector.MatchLabels).To(gomega.Equal(
+				map[string]string{types.ManagedBGPTemplateLabel: "true"}))
 			gomega.Expect(baseConfig.Spec.BGP.Routers).To(gomega.HaveLen(1))
 			gomega.Expect(baseConfig.Spec.BGP.Routers[0].ASN).To(gomega.Equal(uint32(64512)))
 			gomega.Expect(baseConfig.Spec.BGP.Routers[0].Neighbors).To(gomega.HaveLen(2))

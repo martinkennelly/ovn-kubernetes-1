@@ -2271,6 +2271,9 @@ exit
 				{
 					Name:      types.ManagedBGPConfigurationName,
 					Namespace: frrNamespace,
+					// The managed base is a template only; FRR-K8s must not
+					// apply it directly.
+					NodeSelector: map[string]string{types.ManagedBGPTemplateLabel: "true"},
 					Routers: []*testRouter{
 						{ASN: 1, Neighbors: []*testNeighbor{
 							{ASN: 1, Address: "10.0.0.1"}, // self for node
@@ -4183,6 +4186,9 @@ exit
 			g.Expect(err).ToNot(gomega.HaveOccurred())
 
 			c := NewController(nm.Interface(), wf, fakeClientset)
+			// This table exercises legacy per-RA publication. Aggregate
+			// publication is always enabled in production and has dedicated tests.
+			c.aggregate = nil
 
 			// prime the default network NAD namespace
 			namespace := &corev1.Namespace{
@@ -4432,6 +4438,10 @@ func newFRRReconcileTest(t *testing.T, g *gomega.WithT, peerInterface string, ge
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 
 	tt.c = NewController(nm.Interface(), wf, fakeClientset)
+	// These fixtures exercise the legacy per-RA publication path. Aggregate
+	// publication is always enabled in production and has dedicated fixtures
+	// that install the aggregate controller explicitly.
+	tt.c.aggregate = nil
 
 	// prime the default network NAD, annotated as advertised by this
 	// RouteAdvertisements and by another one
@@ -4732,6 +4742,9 @@ func TestController_reconcileOnNetworkActivity(t *testing.T) {
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 
 	c := NewController(nm.Interface(), wf, fakeClientset)
+	// This test observes legacy per-RA objects; aggregate publication has
+	// dedicated coverage.
+	c.aggregate = nil
 
 	// prime the default network NAD
 	defaultNAD, err := util.EnsureDefaultNetworkNAD(context.Background(), c.nadLister, c.nadClient)
@@ -5204,6 +5217,7 @@ func TestUpdates(t *testing.T) {
 			}
 
 			c := NewController(networkmanager.Default().Interface(), wf, fakeClientset)
+			c.aggregate = nil
 			config := &controllerutil.ControllerConfig[ratypes.RouteAdvertisements]{
 				RateLimiter:    workqueue.DefaultTypedControllerRateLimiter[string](),
 				Reconcile:      reconcile,
@@ -5426,9 +5440,11 @@ func TestManagedPeeringMissingInternalIPs(t *testing.T) {
 	tt := newUnsafeInputTest(t, g)
 	client := tt.fakeClientset.FRRClient.ApiV1beta1().FRRConfigurations("frrNamespace")
 	g.Expect(client.Delete(ctx, "frrConfig", metav1.DeleteOptions{})).To(gomega.Succeed(), "remove unsafe fixture template")
-	source := (&testFRRConfig{Name: types.ManagedBGPConfigurationName, Namespace: "frrNamespace", Routers: []*testRouter{
-		{ASN: 1, Neighbors: []*testNeighbor{{ASN: 1, Address: "10.0.0.1"}, {ASN: 1, Address: "10.0.0.2"}}},
-	}}).FRRConfiguration()
+	source := (&testFRRConfig{Name: types.ManagedBGPConfigurationName, Namespace: "frrNamespace",
+		NodeSelector: map[string]string{types.ManagedBGPTemplateLabel: "true"},
+		Routers: []*testRouter{
+			{ASN: 1, Neighbors: []*testNeighbor{{ASN: 1, Address: "10.0.0.1"}, {ASN: 1, Address: "10.0.0.2"}}},
+		}}).FRRConfiguration()
 	_, err := client.Create(ctx, source, metav1.CreateOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "create managed template")
 	_, err = tt.fakeClientset.KubeClient.CoreV1().Nodes().Create(ctx, (&testNode{Name: "node1", InternalIPs: []string{"10.0.0.2"}, SubnetsAnnotation: `{"default":"1.1.1.0/24"}`}).Node(), metav1.CreateOptions{})
