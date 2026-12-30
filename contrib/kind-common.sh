@@ -1932,13 +1932,28 @@ install_frr_k8s() {
   # FRR_K8S_FRR_IMAGE remains overridable for tests that intentionally need a
   # different in-cluster daemonset image.
   #
-  # Match the manifest's current upstream image exactly. If the pinned frr-k8s
-  # manifest changes its FRR image, replace_in_file_or_exit fails and this
-  # override must be reviewed before it changes what CI deploys.
-  replace_in_file_or_exit \
-    "${FRR_TMP_DIR}"/frr-k8s/config/all-in-one/frr-k8s.yaml \
-    "${FRR_K8S_UPSTREAM_FRR_IMAGE}" \
-    "${FRR_K8S_FRR_IMAGE}"
+  # A source override can already carry FRR_DEPLOYED_IMAGE. Accept that or the
+  # pinned upstream image, but reject an unexpected image or a manifest that
+  # mixes FRR images before changing what CI deploys.
+  local frr_yaml="${FRR_TMP_DIR}/frr-k8s/config/all-in-one/frr-k8s.yaml"
+  local manifest_frr_images
+  manifest_frr_images=$(grep -o 'quay.io/frrouting/frr:[^[:space:]]*' "$frr_yaml" | sort -u) || true
+  case "$manifest_frr_images" in
+    "$FRR_K8S_UPSTREAM_FRR_IMAGE"|"$FRR_DEPLOYED_IMAGE"|"$FRR_K8S_FRR_IMAGE")
+      ;;
+    *)
+      echo "Expected all FRR images in ${frr_yaml} to be one of:" \
+        "${FRR_K8S_UPSTREAM_FRR_IMAGE}, ${FRR_DEPLOYED_IMAGE}," \
+        "${FRR_K8S_FRR_IMAGE}; found: ${manifest_frr_images:-none}" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$manifest_frr_images" != "${FRR_K8S_FRR_IMAGE}" ]; then
+    replace_in_file_or_exit \
+      "$frr_yaml" \
+      "$manifest_frr_images" \
+      "${FRR_K8S_FRR_IMAGE}"
+  fi
 
   # The manifest starts bgpd with '-p 0', which disables its listening socket.
   # Enable the standard BGP port instead: no-overlay networks with managed
@@ -1947,7 +1962,6 @@ install_frr_k8s() {
   # managed routing regardless of the transport the default network uses, so
   # this cannot be tied to the default network's mode.
   local bgp_port=179
-  local frr_yaml="${FRR_TMP_DIR}/frr-k8s/config/all-in-one/frr-k8s.yaml"
   grep -q 'bgpd_options=.*-p 0' "$frr_yaml" || {
     echo "expected bgpd_options with '-p 0' not found in $frr_yaml"
     exit 1
