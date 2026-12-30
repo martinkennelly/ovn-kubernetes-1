@@ -452,6 +452,7 @@ func (c *Controller) validateAggregateRawOrder(key aggregateKey, raw frrtypes.Ra
 	if err != nil {
 		return err
 	}
+	candidateVRFs, candidateScopesKnown := rawConfigVRFScopes(raw.Config)
 	for _, cfg := range configs {
 		if cfg.Spec.Raw.Config == "" || cfg.Spec.Raw == raw || cfg.Labels[aggregateGroupLabel] == key.group() {
 			continue
@@ -461,10 +462,51 @@ func (c *Controller) validateAggregateRawOrder(key aggregateKey, raw frrtypes.Ra
 			return err
 		}
 		if selector.Matches(labels.Set(node.Labels)) {
+			// Different aggregate RAs can safely share a node when their
+			// controller-generated raw configs own disjoint VRF scopes.
+			// They can also share the default VRF when their router blocks
+			// are composable in either order (same ASN, compatible
+			// address-family state, and no conflicting neighbors).
+			// Preserve the fail-closed behavior for user-authored or
+			// unrecognized raw config.
+			if candidateScopesKnown && (isManagedAggregateShard(cfg) || isControllerGeneratedLegacyFRRConfiguration(cfg)) {
+				existingVRFs, scopesKnown := rawConfigVRFScopes(cfg.Spec.Raw.Config)
+				if scopesKnown {
+					if disjointVRFScopes(candidateVRFs, existingVRFs) {
+						continue
+					}
+					if composableAggregateDefaultVRF(candidateVRFs, existingVRFs, raw.Config, cfg.Spec.Raw.Config) {
+						continue
+					}
+				}
+			}
 			return fmt.Errorf("%w: raw config ordering depends on FRRConfiguration %s/%s on node %s", errConfig, cfg.Namespace, cfg.Name, key.node)
 		}
 	}
 	return nil
+}
+
+// isControllerGeneratedLegacyFRRConfiguration identifies the per-RA objects
+// written by the legacy publisher. Unlike aggregate shards, their names have
+// random suffixes, so their validated ownership metadata and controller
+// field-manager identity are checked before their raw config can participate
+// in aggregate ordering decisions.
+func isControllerGeneratedLegacyFRRConfiguration(cfg *frrtypes.FRRConfiguration) bool {
+	if cfg.GenerateName != generateName || !strings.HasPrefix(cfg.Name, generateName) {
+		return false
+	}
+	if !isOwnUpdate(cfg.ManagedFields) {
+		return false
+	}
+	if cfg.Annotations[types.OvnRouteAdvertisementsValidatedKey] != "true" {
+		return false
+	}
+	key := strings.Split(cfg.Annotations[types.OvnRouteAdvertisementsKey], "/")
+	if len(key) != 3 || key[0] == "" || key[1] == "" || key[2] == "" {
+		return false
+	}
+	return cfg.Labels[types.OvnRouteAdvertisementsKey] == key[0] &&
+		cfg.Labels[types.OvnRouteAdvertisementsNodeKey] == util.RouteAdvertisementsNodeLabel(key[2])
 }
 
 func sameAggregateSpecs(a, b map[int]*frrtypes.FRRConfiguration) bool {

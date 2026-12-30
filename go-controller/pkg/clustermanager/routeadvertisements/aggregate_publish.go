@@ -100,6 +100,17 @@ func (key aggregateKey) ownsShard(cfg *frrtypes.FRRConfiguration, number int) bo
 		cfg.Annotations[aggregateTemplateKey] == key.templateName()
 }
 
+// isManagedAggregateShard identifies the complete controller-owned shard
+// identity, not just user-copyable labels.
+func isManagedAggregateShard(cfg *frrtypes.FRRConfiguration) bool {
+	key, ok := aggregateKeyFromShard(cfg)
+	if !ok {
+		return false
+	}
+	number, err := strconv.Atoi(cfg.Annotations[aggregateShardKey])
+	return err == nil && number >= 0 && key.ownsShard(cfg, number)
+}
+
 // readAggregateShards reads the group's admitted baseline. This also recovers
 // shard placement after a restart without needing the original RA fragments.
 func (c *Controller) readAggregateShards(ctx context.Context, key aggregateKey) (map[int]*frrtypes.FRRConfiguration, error) {
