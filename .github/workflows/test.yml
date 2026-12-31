@@ -144,7 +144,10 @@ jobs:
             exit 0
         fi
 
-        if docker pull ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-fedora:${{ github.base_ref || github.ref_name }}; then
+        # The upstream image is only compatible with the upstream base branch.
+        # A fork's base branch may carry a different daemonset version, so
+        # build the base image from the checked-out fork base instead.
+        if [ "${{ github.repository }}" = "ovn-kubernetes/ovn-kubernetes" ] && docker pull ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-fedora:${{ github.base_ref || github.ref_name }}; then
             docker tag ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-fedora:${{ github.base_ref || github.ref_name }} ovn-daemonset-fedora:dev
 
             echo "BASE_IMAGE_RESTORED=true" >> "$GITHUB_OUTPUT"
