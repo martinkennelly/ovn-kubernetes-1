@@ -4,6 +4,7 @@
 package routeadvertisements
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"reflect"
@@ -52,6 +53,8 @@ func mergeFRRFragments(fragments []*frrtypes.FRRConfiguration) (frrtypes.FRRConf
 		for i := range router.Neighbors {
 			allowed := &router.Neighbors[i].ToAdvertise.Allowed
 			allowed.Prefixes = sortedUniqueStrings(allowed.Prefixes)
+			received := &router.Neighbors[i].ToReceive.Allowed
+			received.Prefixes = sortedUniquePrefixSelectors(received.Prefixes)
 		}
 		result.BGP.Routers = append(result.BGP.Routers, *router)
 	}
@@ -80,15 +83,60 @@ func mergeFRRRouter(dst *frrtypes.Router, src frrtypes.Router) error {
 		a, b := *existing, peer
 		a.ToAdvertise.Allowed.Prefixes = nil
 		b.ToAdvertise.Allowed.Prefixes = nil
+		// Receive filters are per-RA intent. The merged configuration accepts
+		// the union, matching frr-k8s' mergeAllowedIn semantics.
+		receiveMode, err := mergeAllowModes(a.ToReceive.Allowed.Mode, b.ToReceive.Allowed.Mode)
+		if err != nil {
+			return fmt.Errorf("%w: incompatible settings for BGP neighbor %s in VRF %q", errConfig, neighborKey(peer), src.VRF)
+		}
+		a.ToReceive.Allowed.Mode = receiveMode
+		b.ToReceive.Allowed.Mode = receiveMode
+		a.ToReceive.Allowed.Prefixes = nil
+		b.ToReceive.Allowed.Prefixes = nil
 		if !reflect.DeepEqual(a, b) {
 			return fmt.Errorf("%w: incompatible settings for BGP neighbor %s in VRF %q", errConfig, neighborKey(peer), src.VRF)
 		}
 		existing.ToAdvertise.Allowed.Prefixes = append(existing.ToAdvertise.Allowed.Prefixes, peer.ToAdvertise.Allowed.Prefixes...)
+		existing.ToReceive.Allowed.Mode = receiveMode
+		if receiveMode == frrtypes.AllowAll {
+			existing.ToReceive.Allowed.Prefixes = nil
+		} else {
+			existing.ToReceive.Allowed.Prefixes = append(existing.ToReceive.Allowed.Prefixes, peer.ToReceive.Allowed.Prefixes...)
+		}
 	}
 	return nil
 }
 
+// mergeAllowModes returns the receive mode that accepts the union of both
+// filters. The FRR-K8s API only defines "all" and "filtered"; an empty mode
+// is the CRD default for "filtered".
+func mergeAllowModes(a, b frrtypes.AllowMode) (frrtypes.AllowMode, error) {
+	if a == b {
+		return a, nil
+	}
+	if a == frrtypes.AllowAll || b == frrtypes.AllowAll {
+		return frrtypes.AllowAll, nil
+	}
+	if (a == "" || a == frrtypes.AllowRestricted) && (b == "" || b == frrtypes.AllowRestricted) {
+		return frrtypes.AllowRestricted, nil
+	}
+	return "", fmt.Errorf("incompatible receive modes %q and %q", a, b)
+}
+
 func sortedUniqueStrings(values []string) []string {
 	slices.Sort(values)
+	return slices.Compact(values)
+}
+
+func sortedUniquePrefixSelectors(values []frrtypes.PrefixSelector) []frrtypes.PrefixSelector {
+	slices.SortFunc(values, func(a, b frrtypes.PrefixSelector) int {
+		if c := strings.Compare(a.Prefix, b.Prefix); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.LE, b.LE); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.GE, b.GE)
+	})
 	return slices.Compact(values)
 }
