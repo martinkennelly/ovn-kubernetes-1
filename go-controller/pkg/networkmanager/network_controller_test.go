@@ -1260,6 +1260,55 @@ func TestNodeAdvertisementsReady(t *testing.T) {
 	}
 }
 
+func TestNodeAdvertisementsReadyAggregateShards(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(gomega.Succeed()) })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
+	wf, err := factory.NewNodeWatchFactory(util.GetOVNClientset().GetNodeClientset(), "node")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	defer wf.Shutdown()
+	indexer := wf.FRRConfigurationsInformer().Informer().GetIndexer()
+	c := &networkController{frrIndexer: indexer}
+	network := &util.DefaultNetInfo{}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node",
+		Annotations: map[string]string{types.NodeSubnetsAnnotation: `{"default":"10.0.0.0/24"}`},
+	}}
+	intent := util.RouteAdvertisementsIntent{}
+	ready := func(expected bool) {
+		t.Helper()
+		actual, err := c.nodeAdvertisementsReady("ra", intent, network, node)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(actual).To(gomega.Equal(expected))
+	}
+
+	// Aggregate shards are shared by their template's RAs and carry no RA
+	// label. They still prove the node's prefixes are exported.
+	aggregate := networkReadyConfig(t, "ra", intent, network, node, "aggregate")
+	aggregate.Labels = map[string]string{
+		types.OvnRouteAdvertisementsAggregateKey: "true",
+		types.OvnRouteAdvertisementsNodeKey:      util.RouteAdvertisementsNodeLabel(node.Name),
+	}
+	aggregate.Annotations = nil
+	ready(false)
+	g.Expect(indexer.Add(aggregate)).To(gomega.Succeed())
+	ready(true)
+	g.Expect(frrNeedsUpdate(nil, aggregate)).To(gomega.BeTrue(), "aggregate shard changes must refresh readiness")
+
+	// A configuration with neither the RA nor the aggregate label is not
+	// controller-generated advertisement state.
+	unmanaged := aggregate.DeepCopy()
+	unmanaged.Name = "unmanaged"
+	unmanaged.Labels = map[string]string{
+		types.OvnRouteAdvertisementsNodeKey: util.RouteAdvertisementsNodeLabel(node.Name),
+	}
+	g.Expect(indexer.Add(unmanaged)).To(gomega.Succeed())
+	g.Expect(indexer.Delete(aggregate)).To(gomega.Succeed())
+	ready(false)
+}
+
 // Each RA's intent recorded on the NAD is evaluated independently, without
 // reading the RA: an entry holds until cluster manager changes it.
 func TestSetAdvertisementsFollowsNADIntent(t *testing.T) {

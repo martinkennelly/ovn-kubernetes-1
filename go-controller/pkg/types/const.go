@@ -239,6 +239,11 @@ const (
 	OvnK8sTopoAnno            = OvnK8sPrefix + "/" + "topology-version"
 	OvnK8sSmallMTUTaintKey    = OvnK8sPrefix + "/" + "mtu-too-small"
 	OvnRouteAdvertisementsKey = OvnK8sPrefix + "/route-advertisements"
+	// OvnRouteAdvertisementsAggregateKey labels the shared FRRConfigurations
+	// published by the RouteAdvertisements aggregate controller. Aggregate
+	// shards have no single owning RA, so they cannot carry
+	// OvnRouteAdvertisementsKey.
+	OvnRouteAdvertisementsAggregateKey = OvnK8sPrefix + "/route-advertisements-aggregate"
 	// OvnRouteAdvertisementsValidatedKey annotates a FRRConfiguration
 	// generated from input validated by the RouteAdvertisements controller
 	OvnRouteAdvertisementsValidatedKey = OvnK8sPrefix + "/route-advertisements-validated"

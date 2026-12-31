@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	aggregateLabel       = "k8s.ovn.org/route-advertisements-aggregate"
+	aggregateLabel       = types.OvnRouteAdvertisementsAggregateKey
 	aggregateGroupLabel  = "k8s.ovn.org/route-advertisements-group"
 	aggregateTemplateKey = "k8s.ovn.org/route-advertisements-template"
 	aggregateShardKey    = "k8s.ovn.org/route-advertisements-shard"

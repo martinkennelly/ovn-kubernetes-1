@@ -830,18 +830,35 @@ func (c *networkController) nodeAdvertisementsReady(raName string, intent util.R
 		return false, nil
 	}
 	vrf := intent.ResolvedVRF(network)
-	for _, obj := range configs {
-		cfg := obj.(*frrtypes.FRRConfiguration)
+	exportsPrefixes := func(cfg *frrtypes.FRRConfiguration) {
 		if !cfg.DeletionTimestamp.IsZero() {
-			continue
+			return
 		}
 		selector, err := metav1.LabelSelectorAsSelector(&cfg.Spec.NodeSelector)
 		if err != nil || !selector.Matches(labels.Set(node.Labels)) {
-			continue
+			return
 		}
 		prefixes = slices.DeleteFunc(prefixes, func(prefix string) bool {
 			return util.RouteAdvertisementsConfigurationExportsPrefix(cfg, vrf, prefix)
 		})
+	}
+	for _, obj := range configs {
+		exportsPrefixes(obj.(*frrtypes.FRRConfiguration))
+		if len(prefixes) == 0 {
+			return true, nil
+		}
+	}
+	// Aggregate shards are shared by every RA using the same peering template
+	// and node, so they carry no single RA label. The node informer already
+	// holds only this node's configurations, so check the remaining prefixes
+	// against its aggregate shards.
+	objects := c.frrIndexer.List()
+	for _, obj := range objects {
+		cfg := obj.(*frrtypes.FRRConfiguration)
+		if cfg.Labels[types.OvnRouteAdvertisementsAggregateKey] != "true" {
+			continue
+		}
+		exportsPrefixes(cfg)
 		if len(prefixes) == 0 {
 			return true, nil
 		}
@@ -854,7 +871,13 @@ func frrNeedsUpdate(old, new *frrtypes.FRRConfiguration) bool {
 		reflect.DeepEqual(old.DeletionTimestamp, new.DeletionTimestamp) {
 		return false
 	}
-	// The informer already filters objects to this node.
-	return (old != nil && old.Labels[types.OvnRouteAdvertisementsKey] != "") ||
-		(new != nil && new.Labels[types.OvnRouteAdvertisementsKey] != "")
+	// The informer already filters objects to this node. Aggregate shards have
+	// no RA label but are just as relevant to local advertisement readiness.
+	return (old != nil && isAdvertisementFRRConfiguration(old)) ||
+		(new != nil && isAdvertisementFRRConfiguration(new))
+}
+
+func isAdvertisementFRRConfiguration(cfg *frrtypes.FRRConfiguration) bool {
+	return cfg.Labels[types.OvnRouteAdvertisementsKey] != "" ||
+		cfg.Labels[types.OvnRouteAdvertisementsAggregateKey] == "true"
 }
