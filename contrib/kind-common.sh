@@ -944,6 +944,8 @@ align_metallb_pool_with_ip_family() {
 install_metallb() {
   local metallb_version=v0.16.1
   local metallb_upstream_frr_image=quay.io/frrouting/frr:10.5.3
+  local frr_image_repository="${FRR_DEPLOYED_IMAGE%:*}"
+  local frr_image_tag="${FRR_DEPLOYED_IMAGE##*:}"
   mkdir -p /tmp/metallb
   local builddir
   builddir=$(mktemp -d "${METALLB_DIR}/XXXXXX")
@@ -978,7 +980,13 @@ install_metallb() {
   replace_in_file_or_exit \
     charts/metallb/values.yaml \
     "tag: ${metallb_upstream_frr_image##*:}" \
-    "tag: ${FRR_DEPLOYED_IMAGE##*:}"
+    "tag: ${frr_image_tag}"
+  replace_in_file_or_exit \
+    charts/metallb/values.yaml \
+    "repository: ${metallb_upstream_frr_image%:*}" \
+    "repository: ${frr_image_repository}"
+
+  install_frr_image_override "${FRR_DEPLOYED_IMAGE}"
 
   pip install -r dev-env/requirements.txt
 
@@ -1554,6 +1562,23 @@ install_image() {
   fi
 }
 
+# Load a CI-built local FRR image into the kind nodes. Published images are
+# pulled by the cluster as before.
+install_frr_image_override() {
+  local image="$1"
+
+  case "$image" in
+    localhost/*)
+      if [ "${KIND_LOCAL_REGISTRY}" = true ]; then
+        echo "Local FRR image ${image} requires a registry reference when" \
+          "KIND_LOCAL_REGISTRY=true" >&2
+        exit 1
+      fi
+      install_image "$image"
+      ;;
+  esac
+}
+
 install_dnsnameresolver_images() {
   install_image ${COREDNS_WITH_OCP_DNSNAMERESOLVER}
   install_image ${DNSNAMERESOLVER_OPERATOR}
@@ -1672,10 +1697,14 @@ readonly FRR_K8S_REPO FRR_K8S_GIT_REF
 readonly FRR_K8S_OVNK_BGP_PATCH="${DIR}/frr-k8s/patches/0001-Improvements-to-the-demo.patch"
 readonly FRR_K8S_UPSTREAM_FRR_IMAGE=quay.io/frrouting/frr:10.4.3
 readonly FRR_K8S_UPSTREAM_IMAGE=quay.io/metallb/frr-k8s:main
-readonly FRR_DEPLOYED_IMAGE=quay.io/frrouting/frr:10.6.2
+readonly FRR_K8S_REVIEWED_IMAGE=quay.io/mkennell/frr-k8s:a201-k3
+readonly FRR_K8S_REVIEWED_FRR_IMAGE=quay.io/frrouting/frr:10.6.2
+FRR_DEPLOYED_IMAGE=${FRR_DEPLOYED_IMAGE:-quay.io/frrouting/frr:10.6.2}
+readonly FRR_DEPLOYED_IMAGE
 # Override to test newer FRR builds in the in-cluster frr-k8s daemonset
 # without changing the pinned frr-k8s release.
 FRR_K8S_FRR_IMAGE=${FRR_K8S_FRR_IMAGE:-${FRR_DEPLOYED_IMAGE}}
+readonly FRR_K8S_FRR_IMAGE
 readonly FRR_TMP_DIR=$(mktemp -d -u)
 
 clone_frr() {
@@ -1691,6 +1720,12 @@ clone_frr() {
       # avoids checkout --guess turning --detach into a tracking-branch create.
       git fetch origin "$FRR_K8S_GIT_REF"
       git checkout --detach FETCH_HEAD
+    fi
+    if [ -n "${FRR_K8S_HEAD:-}" ] &&
+       [ "$(git rev-parse HEAD)" != "${FRR_K8S_HEAD}" ]; then
+      echo "Expected frr-k8s ${FRR_K8S_GIT_REF} at ${FRR_K8S_HEAD}," \
+        "got $(git rev-parse HEAD)" >&2
+      exit 1
     fi
     popd
 
@@ -1931,12 +1966,17 @@ install_frr_k8s_image() {
   fi
 
   local manifest_frr_k8s_images
-  manifest_frr_k8s_images=$(grep -o 'quay.io/metallb/frr-k8s:[^[:space:]]*' "${frr_yaml}" | sort -u) || true
-  if [ "${manifest_frr_k8s_images}" != "${FRR_K8S_UPSTREAM_IMAGE}" ]; then
-    echo "Expected every frr-k8s image in ${frr_yaml} to be" \
-      "${FRR_K8S_UPSTREAM_IMAGE}; found: ${manifest_frr_k8s_images:-none}" >&2
-    exit 1
-  fi
+  manifest_frr_k8s_images=$(grep -o 'quay.io/[^[:space:]]*frr-k8s:[^[:space:]]*' "${frr_yaml}" | sort -u) || true
+  case "${manifest_frr_k8s_images}" in
+    "${FRR_K8S_UPSTREAM_IMAGE}"|"${FRR_K8S_REVIEWED_IMAGE}")
+      ;;
+    *)
+      echo "Expected every frr-k8s image in ${frr_yaml} to be one of:" \
+        "${FRR_K8S_UPSTREAM_IMAGE}, ${FRR_K8S_REVIEWED_IMAGE};" \
+        "found: ${manifest_frr_k8s_images:-none}" >&2
+      exit 1
+      ;;
+  esac
 
   echo "Building frr-k8s image ${frr_k8s_image} from ${FRR_K8S_REPO}@${frr_k8s_commit}"
   ${OCI_BIN} build -t "${frr_k8s_image}" \
@@ -1963,7 +2003,7 @@ install_frr_k8s_image() {
 
   replace_in_file_or_exit \
     "${frr_yaml}" \
-    "${FRR_K8S_UPSTREAM_IMAGE}" \
+    "${manifest_frr_k8s_images}" \
     "${frr_k8s_image}"
 
   if grep -A1 -F "image: ${frr_k8s_image}" "${frr_yaml}" | grep -q 'imagePullPolicy: Always'; then
@@ -2008,11 +2048,12 @@ install_frr_k8s() {
   local manifest_frr_images
   manifest_frr_images=$(grep -o 'quay.io/frrouting/frr:[^[:space:]]*' "$frr_yaml" | sort -u) || true
   case "$manifest_frr_images" in
-    "$FRR_K8S_UPSTREAM_FRR_IMAGE"|"$FRR_DEPLOYED_IMAGE"|"$FRR_K8S_FRR_IMAGE")
+    "$FRR_K8S_UPSTREAM_FRR_IMAGE"|"$FRR_K8S_REVIEWED_FRR_IMAGE"|"$FRR_DEPLOYED_IMAGE"|"$FRR_K8S_FRR_IMAGE")
       ;;
     *)
       echo "Expected all FRR images in ${frr_yaml} to be one of:" \
-        "${FRR_K8S_UPSTREAM_FRR_IMAGE}, ${FRR_DEPLOYED_IMAGE}," \
+        "${FRR_K8S_UPSTREAM_FRR_IMAGE}, ${FRR_K8S_REVIEWED_FRR_IMAGE}," \
+        "${FRR_DEPLOYED_IMAGE}," \
         "${FRR_K8S_FRR_IMAGE}; found: ${manifest_frr_images:-none}" >&2
       exit 1
       ;;
@@ -2025,6 +2066,8 @@ install_frr_k8s() {
   fi
 
   install_frr_k8s_image "${frr_yaml}"
+
+  install_frr_image_override "${FRR_K8S_FRR_IMAGE}"
 
   # The manifest starts bgpd with '-p 0', which disables its listening socket.
   # Enable the standard BGP port instead: no-overlay networks with managed
