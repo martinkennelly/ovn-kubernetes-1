@@ -4,12 +4,16 @@
 package routeadvertisements
 
 import (
+	"errors"
 	"testing"
 
+	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
 	"github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
@@ -94,4 +98,78 @@ func TestAggregateBootstrapReplaysDeletedOwner(t *testing.T) {
 		}
 		return current.Annotations[types.OvnRouteAdvertisementsKey]
 	}).Should(gomega.Equal(`["other"]`))
+}
+
+func TestAggregateRestartHoldsUnfencedLegacyHandoff(t *testing.T) {
+	for _, removeInventory := range []bool{false, true} {
+		name := "tracked shard"
+		if removeInventory {
+			name = "older shard without inventory"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			tt := newFRRReconcileTest(t, g, "eth0")
+			config.OVNKubernetesFeature.EnableEVPN = false
+			tt.useTypedPeeringTemplate()
+			tt.allowFRRDryRunWrites()
+			ctx, c := t.Context(), tt.c
+			key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+			c.aggregate = c.newAggregateController()
+			g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+			g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+			g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+			before, err := c.readAggregateShards(ctx, key)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(before).To(gomega.HaveLen(1))
+
+			frrAPI := c.frrClient.ApiV1beta1().FRRConfigurations(key.namespace)
+			if removeInventory {
+				delete(before[0].Annotations, aggregateOwnersKey)
+				before[0], err = frrAPI.Update(ctx, before[0], metav1.UpdateOptions{})
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+			template, err := frrAPI.Get(ctx, key.template, metav1.GetOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			template.Spec.Raw.Config = "router bgp 1\nexit\n"
+			_, err = frrAPI.Update(ctx, template, metav1.UpdateOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			tt.waitForFRRCache()
+
+			legacyCreates := 0
+			c.frrClient.(Fake).PrependReactor("create", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				create := action.(clienttesting.CreateAction)
+				cfg := create.GetObject().(*frrtypes.FRRConfiguration)
+				if cfg.Labels[types.OvnRouteAdvertisementsKey] == "ra" {
+					legacyCreates++
+					return true, nil, errors.New("legacy create failed")
+				}
+				return false, nil, nil
+			})
+
+			c.aggregate = c.newAggregateController()
+			g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+			g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+			g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+			tt.expectRAStatus(false, true)
+			current, err := c.raClient.K8sV1().RouteAdvertisements().Get(ctx, "ra", metav1.GetOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(current.Status.Status).To(gomega.ContainSubstring("restore an aggregate-compatible configuration"))
+			g.Expect(legacyCreates).To(gomega.BeZero(), "an unfenced handoff must preserve the shard without attempting a legacy create")
+			after, err := c.readAggregateShards(ctx, key)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(after).To(gomega.Equal(before))
+
+			g.Expect(c.raClient.K8sV1().RouteAdvertisements().Delete(ctx, "ra", metav1.DeleteOptions{})).To(gomega.Succeed())
+			g.Eventually(func() bool {
+				_, err := c.raLister.Get("ra")
+				return apierrors.IsNotFound(err)
+			}).Should(gomega.BeTrue())
+			g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+			g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+			g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+			after, err = c.readAggregateShards(ctx, key)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(after).To(gomega.BeEmpty())
+		})
+	}
 }

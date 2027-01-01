@@ -164,6 +164,7 @@ func (s *aggregateStore) excludeLegacy(groups sets.Set[string]) {
 			continue
 		}
 		delete(s.byKey, key)
+		delete(s.holds, key)
 		for name, entry := range s.byRA {
 			delete(entry.fragments, key)
 			delete(s.waiting[name], key)
@@ -218,7 +219,13 @@ func (s *aggregateStore) releaseHold(name string) []aggregateKey {
 	defer s.mu.Unlock()
 	var released []aggregateKey
 	for key, owners := range s.holds {
+		if owners[name] == nil {
+			continue
+		}
 		delete(owners, name)
+		// Even a deleted owner with no generated fragment must wait for
+		// the group's withdrawal before cleaning up its NAD references.
+		s.markChanged(name, key, s.byKey[key])
 		if len(owners) == 0 {
 			delete(s.holds, key)
 			released = append(released, key)

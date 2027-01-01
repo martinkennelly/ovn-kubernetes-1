@@ -35,6 +35,7 @@ const (
 )
 
 var (
+	errAggregateHandoff    = fmt.Errorf("%w: restore an aggregate-compatible configuration before changing publication mode", errConfig)
 	errAggregateInProgress = errors.New("waiting for FRRConfiguration aggregate publication")
 	errAggregateHeld       = errors.New("retaining published FRRConfiguration shards")
 )
@@ -215,16 +216,19 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		if !supported && err == nil {
 			legacyRAs.Insert(ra.Name)
 		}
-		if failure := errors.Join(result.failureError(), err); failure != nil {
-			keys := publishedOwners[ra.Name]
-			if slices.Contains(ra.Spec.Advertisements, ratypes.PodNetwork) {
-				// Older shards cannot tell us which pod-network owners
-				// contributed. Preserve those groups until inputs return.
-				keys = keys.Union(unattributed)
-			}
+		failure := errors.Join(result.failureError(), err)
+		if failure != nil || !supported {
+			// Even a legacy-only RA may have changed mode since an
+			// older shard was published without an owner inventory.
+			keys := publishedOwners[ra.Name].Union(unattributed)
 			for key := range keys {
-				store.hold(key, ra.Name, fmt.Errorf("%w for %s until RouteAdvertisements %s can regenerate: %w",
-					errAggregateHeld, key, ra.Name, failure))
+				if !supported && err == nil {
+					store.hold(key, ra.Name, fmt.Errorf("%w for %s: RouteAdvertisements %s: %w",
+						errAggregateHeld, key, ra.Name, errAggregateHandoff))
+				} else {
+					store.hold(key, ra.Name, fmt.Errorf("%w for %s until RouteAdvertisements %s can regenerate: %w",
+						errAggregateHeld, key, ra.Name, failure))
+				}
 			}
 			continue
 		}
@@ -268,7 +272,7 @@ func (c *Controller) reconcileAggregate(ctx context.Context, value string) error
 		return fmt.Errorf("invalid aggregate key %q", value)
 	}
 	store := c.aggregate.store
-	if store.groupHold(key) != nil {
+	if store.legacy.Has(key.group()) || store.groupHold(key) != nil {
 		return nil
 	}
 	snapshot := store.snapshot(key)
@@ -447,20 +451,21 @@ func (c *Controller) submitAggregate(
 	if aggregate == nil {
 		return c.updateFRRConfigurations(ctx, name, result)
 	}
+	store := aggregate.store
+	hold := store.ownerHold(name)
+	if hold != nil && ra != nil && result.failureError() != nil {
+		return false, hold
+	}
 	fragments, supported, err := c.aggregateFragments(ra, result.frrConfigs)
 	if err != nil {
 		return false, err
 	}
-	store := aggregate.store
-	if hold := store.ownerHold(name); hold != nil && ra != nil {
-		if result.failureError() != nil {
+	if !supported {
+		if hold != nil {
 			return false, hold
 		}
-	}
-	if !supported {
 		if store.manages(name) {
-			result.failedFRRUpdate = true
-			return false, &nodeGenerationError{errs: []error{fmt.Errorf("%w: changing an aggregated RA to a legacy configuration requires a handoff", errConfig)}}
+			return false, fmt.Errorf("%w: %w", errAggregateHeld, errAggregateHandoff)
 		}
 		return c.updateFRRConfigurations(ctx, name, result)
 	}
@@ -471,8 +476,15 @@ func (c *Controller) submitAggregate(
 			delete(fragments, key)
 		}
 	}
-	if len(fragments) == 0 && !store.manages(name) && store.ownerHold(name) == nil {
+	if len(fragments) == 0 && !store.manages(name) && hold == nil {
 		return c.updateFRRConfigurations(ctx, name, result)
+	}
+	if hold != nil {
+		// A stale informer result cannot authorize retirement of the
+		// only published copy. Recheck before releasing the group.
+		if err := c.verifyAggregateOwner(ctx, name, ra); err != nil {
+			return false, err
+		}
 	}
 	changed := store.replace(ownerForRA(name, ra), fragments)
 	changed = append(changed, store.releaseHold(name)...)
@@ -495,17 +507,24 @@ func (c *Controller) submitAggregate(
 
 	// The asynchronous publication might have completed after an update or a
 	// same-name recreation. Recheck identity and generation before NAD writes.
-	current, err := c.raClient.K8sV1().RouteAdvertisements().Get(ctx, name, metav1.GetOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err := c.verifyAggregateOwner(ctx, name, ra); err != nil {
 		return false, err
-	}
-	if (ra == nil && err == nil) || (ra != nil && (apierrors.IsNotFound(err) || current.UID != ra.UID || current.Generation != ra.Generation)) {
-		c.raController.Reconcile(name)
-		return false, errAggregateInProgress
 	}
 	// Keep any deliberately retained legacy groups current without recreating
 	// single-RA objects for groups already migrated.
 	result.nodeErrors = append(result.nodeErrors, store.nodeFailures(fragments)...)
 	result.frrConfigs = legacyConfigs
 	return c.updateFRRConfigurations(ctx, name, result)
+}
+
+func (c *Controller) verifyAggregateOwner(ctx context.Context, name string, ra *ratypes.RouteAdvertisements) error {
+	current, err := c.raClient.K8sV1().RouteAdvertisements().Get(ctx, name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if (ra == nil && err == nil) || (ra != nil && (apierrors.IsNotFound(err) || current.UID != ra.UID || current.Generation != ra.Generation)) {
+		c.raController.Reconcile(name)
+		return errAggregateInProgress
+	}
+	return nil
 }
