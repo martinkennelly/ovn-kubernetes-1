@@ -234,3 +234,96 @@ func TestAggregateRestartDoesNotAttributeDeletedUIDToLegacyReplacement(t *testin
 	g.Expect(legacy).To(gomega.HaveLen(1))
 	g.Expect(legacy["ra/frrConfig/node"].Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"1.1.9.0/24"}))
 }
+
+func TestAggregateRestartAfterPartialShardWrite(t *testing.T) {
+	tests := []struct {
+		name, staleInventory string
+		hold                 bool
+	}{
+		{name: "owner on stale per-shard inventory", staleInventory: "ra/live-uid", hold: true},
+		{name: "old replicated inventory beside new per-shard inventory", staleInventory: "other/other-uid,ra/live-uid", hold: true},
+		{name: "inventory-free stale shard beside tracked shard", hold: true},
+		{name: "incomplete stale inventory beside tracked shard", staleInventory: "other/other-uid,", hold: true},
+		{name: "stale UID belongs to deleted owner", staleInventory: "ra/deleted-uid"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			tt := newFRRReconcileTest(t, g, "eth0")
+			config.OVNKubernetesFeature.EnableEVPN = false
+			config.Default.Transport = types.NetworkTransportNoOverlay
+			tt.useTypedPeeringTemplate()
+			tt.allowFRRDryRunWrites()
+			ctx, c := t.Context(), tt.c
+			key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+
+			ra := (&testRA{Name: "ra", AdvertisePods: true, AdvertiseEgressIPs: true, SelectsDefault: true}).RouteAdvertisements()
+			ra.UID, ra.Generation = "live-uid", 2
+			tt.updateRA(ra)
+			other := (&testRA{Name: "other", AdvertisePods: true, SelectsDefault: true}).RouteAdvertisements()
+			other.UID, other.Generation = "other-uid", 1
+			ras := c.raClient.K8sV1().RouteAdvertisements()
+			_, err := ras.Create(ctx, other, metav1.CreateOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Eventually(func() error { _, err := c.raLister.Get(other.Name); return err }).Should(gomega.Succeed())
+
+			result := c.generateFRRConfigurations(ctx, other)
+			g.Expect(result.failureError()).To(gomega.Succeed())
+			fragments, supported, err := c.aggregateFragments(other, &result)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(supported).To(gomega.BeTrue())
+			g.Expect(fragments).To(gomega.HaveKey(key))
+			desired, err := planAggregateShards(key, []aggregateFragment{{
+				owner: ownerForRA(other.Name, other), config: fragments[key],
+			}}, nil)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(desired).To(gomega.HaveKey(0))
+
+			stale := desired[0].DeepCopy()
+			stale.Name = key.baseName() + "-1"
+			stale.Annotations[aggregateShardKey] = "1"
+			stale.Spec.BGP.Routers[0].Prefixes = []string{"1.1.9.0/24"}
+			if test.staleInventory == "" {
+				delete(stale.Annotations, aggregateOwnersKey)
+			} else {
+				stale.Annotations[aggregateOwnersKey] = test.staleInventory
+			}
+			frr := c.frrClient.ApiV1beta1().FRRConfigurations(key.namespace)
+			stale, err = frr.Create(ctx, stale, metav1.CreateOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+
+			failDelete := true
+			c.frrClient.(Fake).PrependReactor("delete", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				if failDelete && action.(clienttesting.DeleteAction).GetName() == stale.Name {
+					return true, nil, errors.New("injected obsolete shard delete failure")
+				}
+				return false, nil, nil
+			})
+			g.Expect(c.writeAggregateShards(ctx, key, map[int]*frrtypes.FRRConfiguration{1: stale}, desired)).
+				To(gomega.MatchError(gomega.ContainSubstring("injected obsolete shard delete failure")))
+			failDelete = false
+			partial, err := c.readAggregateShards(ctx, key)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(partial).To(gomega.HaveLen(2))
+			g.Expect(partial[0].Annotations[aggregateOwnersKey]).To(gomega.Equal("other/other-uid"))
+
+			c.aggregate = c.newAggregateController()
+			g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+			g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+			g.Expect(c.reconcile(ctx, ra.Name)).To(gomega.Succeed())
+			after, err := c.readAggregateShards(ctx, key)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			if test.hold {
+				g.Expect(c.aggregate.store.groupHold(key)).To(gomega.MatchError(gomega.ContainSubstring("before changing publication mode")))
+				g.Expect(after).To(gomega.Equal(partial))
+				g.Expect(tt.generatedConfigs(ra.Name)).To(gomega.BeEmpty())
+				return
+			}
+
+			g.Expect(c.aggregate.store.groupHold(key)).To(gomega.Succeed())
+			g.Expect(after).To(gomega.HaveLen(1))
+			g.Expect(after).To(gomega.HaveKey(0))
+			g.Expect(tt.generatedConfigs(ra.Name)).To(gomega.HaveLen(1))
+		})
+	}
+}
