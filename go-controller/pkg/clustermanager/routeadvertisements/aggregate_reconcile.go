@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,6 +41,27 @@ type aggregateController struct {
 	queue   controllerutil.Reconciler
 	pending *pendingWrites
 	ready   atomic.Bool
+
+	bootstrapMu   sync.Mutex
+	bootstrapKeys sets.Set[string]
+}
+
+// deferUntilReady retains even keys for deleted RAs, which ReconcileAll cannot
+// recover from the informer once the store is published.
+func (a *aggregateController) deferUntilReady(name string) bool {
+	if a.ready.Load() {
+		return false
+	}
+	a.bootstrapMu.Lock()
+	defer a.bootstrapMu.Unlock()
+	if a.ready.Load() {
+		return false
+	}
+	if a.bootstrapKeys == nil {
+		a.bootstrapKeys = sets.New[string]()
+	}
+	a.bootstrapKeys.Insert(name)
+	return true
 }
 
 func (c *Controller) newAggregateController() *aggregateController {
@@ -191,8 +213,15 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		return err
 	}
 	store.excludeLegacy(legacy)
+	c.aggregate.bootstrapMu.Lock()
 	c.aggregate.store = store
 	c.aggregate.ready.Store(true)
+	deferred := c.aggregate.bootstrapKeys
+	c.aggregate.bootstrapKeys = nil
+	c.aggregate.bootstrapMu.Unlock()
+	for name := range deferred {
+		c.raController.Reconcile(name)
+	}
 	for _, key := range store.keys() {
 		c.aggregate.queue.Reconcile(key.String())
 	}
