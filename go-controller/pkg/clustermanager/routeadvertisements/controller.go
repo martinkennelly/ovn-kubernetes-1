@@ -465,7 +465,7 @@ func (c *Controller) handleReconcileError(ctx context.Context, key string, error
 // The controller processes selected events of RouteAdvertisements,
 // FRRConfigurations, Nodes, EgressIPs, NADs and namespaces.
 func (c *Controller) reconcile(ctx context.Context, name string) error {
-	if c.aggregate != nil && !c.aggregate.ready.Load() {
+	if c.aggregate != nil && c.aggregate.deferUntilReady(name) {
 		return nil
 	}
 	// The cache must show this RA's own last writes before we compare it
