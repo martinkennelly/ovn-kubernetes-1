@@ -102,12 +102,14 @@ func TestAggregateBootstrapReplaysDeletedOwner(t *testing.T) {
 }
 
 func TestAggregateRestartHoldsUnfencedLegacyHandoff(t *testing.T) {
-	for _, removeInventory := range []bool{false, true} {
-		name := "tracked shard"
-		if removeInventory {
-			name = "older shard without inventory"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name, inventory string
+	}{
+		{"shard with owner UID", "ra/ra-uid"},
+		{"shard with owner name only", "ra"},
+		{"older shard without inventory", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			g := gomega.NewWithT(t)
 			tt := newFRRReconcileTest(t, g, "eth0")
 			config.OVNKubernetesFeature.EnableEVPN = false
@@ -115,6 +117,9 @@ func TestAggregateRestartHoldsUnfencedLegacyHandoff(t *testing.T) {
 			tt.useTypedPeeringTemplate()
 			tt.allowFRRDryRunWrites()
 			ctx, c := t.Context(), tt.c
+			owner := (&testRA{Name: "ra", AdvertisePods: true, SelectsDefault: true}).RouteAdvertisements()
+			owner.UID, owner.Generation = "ra-uid", 1
+			tt.updateRA(owner)
 			key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
 			c.aggregate = c.newAggregateController()
 			g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
@@ -125,8 +130,12 @@ func TestAggregateRestartHoldsUnfencedLegacyHandoff(t *testing.T) {
 			g.Expect(before).To(gomega.HaveLen(1))
 
 			frrAPI := c.frrClient.ApiV1beta1().FRRConfigurations(key.namespace)
-			if removeInventory {
-				delete(before[0].Annotations, aggregateOwnersKey)
+			if before[0].Annotations[aggregateOwnersKey] != test.inventory {
+				if test.inventory == "" {
+					delete(before[0].Annotations, aggregateOwnersKey)
+				} else {
+					before[0].Annotations[aggregateOwnersKey] = test.inventory
+				}
 				before[0], err = frrAPI.Update(ctx, before[0], metav1.UpdateOptions{})
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 			}
@@ -174,4 +183,54 @@ func TestAggregateRestartHoldsUnfencedLegacyHandoff(t *testing.T) {
 			g.Expect(after).To(gomega.BeEmpty())
 		})
 	}
+}
+
+func TestAggregateRestartDoesNotAttributeDeletedUIDToLegacyReplacement(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
+	tt.useTypedPeeringTemplate()
+	tt.allowFRRDryRunWrites()
+	ctx, c := t.Context(), tt.c
+	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+
+	previous := (&testRA{Name: "ra", AdvertisePods: true, SelectsDefault: true}).RouteAdvertisements()
+	previous.UID, previous.Generation = "old-owner", 1
+	tt.updateRA(previous)
+
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+	before, err := c.readAggregateShards(ctx, key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(before).To(gomega.HaveLen(1))
+	g.Expect(before[0].Annotations[aggregateOwnersKey]).To(gomega.Equal("ra/old-owner"))
+
+	// The controller only sees the replacement after restart.
+	ras := c.raClient.K8sV1().RouteAdvertisements()
+	g.Expect(ras.Delete(ctx, previous.Name, metav1.DeleteOptions{})).To(gomega.Succeed())
+	replacement := (&testRA{Name: previous.Name, AdvertisePods: true, AdvertiseEgressIPs: true, SelectsDefault: true}).RouteAdvertisements()
+	replacement.UID, replacement.Generation = "new-owner", 1
+	_, err = ras.Create(ctx, replacement, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Eventually(func() bool {
+		current, err := c.raLister.Get(replacement.Name)
+		return err == nil && current.UID == replacement.UID
+	}).Should(gomega.BeTrue())
+	tt.updateNodeSubnets("node", `{"default":"1.1.9.0/24"}`)
+
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.aggregate.store.groupHold(key)).To(gomega.Succeed())
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+	after, err := c.readAggregateShards(ctx, key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(after).To(gomega.BeEmpty())
+
+	g.Expect(c.reconcile(ctx, replacement.Name)).To(gomega.Succeed())
+	tt.expectRAStatus(true, false)
+	legacy := tt.generatedConfigs(replacement.Name)
+	g.Expect(legacy).To(gomega.HaveLen(1))
+	g.Expect(legacy["ra/frrConfig/node"].Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"1.1.9.0/24"}))
 }

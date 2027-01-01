@@ -276,18 +276,14 @@ func (c *Controller) migrateLegacyGroups(
 			continue
 		}
 		fragments := store.snapshot(key).fragments
-		desired := make([]*frrtypes.FRRConfiguration, 0, len(fragments))
-		for _, fragment := range fragments {
-			desired = append(desired, fragment.config)
-		}
 		old := legacy[key]
 		existing, err := c.readAggregateShards(ctx, key)
 		if err != nil {
 			return nil, err
 		}
-		shards, err := planAggregateShards(key, desired, existing)
+		shards, err := planAggregateShards(key, fragments, existing)
 		if phase != migrationRetiring {
-			equivalent, compareErr := compareMigrationSpecs(old, desired)
+			equivalent, compareErr := compareMigrationSpecs(old, aggregateFragmentConfigs(fragments))
 			if (!equivalent || compareErr != nil || err != nil) && len(existing) == 0 {
 				if err := c.writeMigrationState(ctx, state, phaseKey, migrationLegacyGroup); err != nil {
 					return nil, err
