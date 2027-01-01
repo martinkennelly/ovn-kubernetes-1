@@ -12,11 +12,16 @@ import (
 	nadtypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
 	frrfake "github.com/metallb/frr-k8s/pkg/client/clientset/versioned/fake"
+	"github.com/onsi/gomega"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	rafake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1/apis/clientset/versioned/fake"
+	ralisters "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1/apis/listers/routeadvertisements/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
@@ -219,6 +224,7 @@ func BenchmarkRAReconcileNoop(b *testing.B) {
 			}
 			clients := util.GetOVNClientset(objects...).GetClusterManagerClientset()
 			addGenerateNameReactor[*frrfake.Clientset](clients.FRRClient)
+			versionStatusWrites(clients.RouteAdvertisementsClient.(*rafake.Clientset))
 			ra := (&testRA{Name: "benchmark", AdvertisePods: true, SelectsDefault: true}).RouteAdvertisements()
 			if _, err := clients.RouteAdvertisementsClient.K8sV1().RouteAdvertisements().Create(context.Background(), ra, metav1.CreateOptions{}); err != nil {
 				b.Fatal(err)
@@ -234,19 +240,8 @@ func BenchmarkRAReconcileNoop(b *testing.B) {
 				b.Fatal(err)
 			}
 			ctx := context.Background()
-			// Converge: publish the configurations and the status, and wait
-			// until the cache shows them, as the controller itself would.
-			for i := 0; i < 2; i++ {
-				if err := c.reconcile(ctx, "benchmark"); err != nil {
-					b.Fatal(err)
-				}
-				deadline := time.Now().Add(30 * time.Second)
-				for c.pendingFRR.waiting("benchmark") || c.pendingNAD.waiting("benchmark") {
-					if time.Now().After(deadline) {
-						b.Fatal("the cache did not observe the RA's writes")
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
+			if err := prepareNoopReconcile(ctx, c, "benchmark"); err != nil {
+				b.Fatal(err)
 			}
 			existing, err := c.listExistingFRRConfigurations("benchmark")
 			if err != nil || len(existing) != nodeCount {
@@ -263,4 +258,75 @@ func BenchmarkRAReconcileNoop(b *testing.B) {
 			}
 		})
 	}
+}
+
+func prepareNoopReconcile(ctx context.Context, c *Controller, name string) error {
+	// Converge and wait for the informer to observe each API write.
+	for range 2 {
+		if err := c.reconcile(ctx, name); err != nil {
+			return err
+		}
+		deadline := time.NewTimer(30 * time.Second)
+		poll := time.NewTicker(10 * time.Millisecond)
+		for c.pendingFRR.waiting(name) || c.pendingNAD.waiting(name) || c.pendingRA.waiting(name) {
+			select {
+			case <-ctx.Done():
+				poll.Stop()
+				deadline.Stop()
+				return ctx.Err()
+			case <-deadline.C:
+				poll.Stop()
+				return fmt.Errorf("the cache did not observe writes for %s", name)
+			case <-poll.C:
+			}
+		}
+		poll.Stop()
+		deadline.Stop()
+	}
+
+	type fakeActions interface {
+		Actions() []clienttesting.Action
+	}
+	clients := []fakeActions{c.frrClient.(fakeActions), c.nadClient.(fakeActions), c.raClient.(fakeActions)}
+	before := make([]int, len(clients))
+	for i, client := range clients {
+		before[i] = len(client.Actions())
+	}
+	if err := c.reconcile(ctx, name); err != nil {
+		return err
+	}
+	for i, client := range clients {
+		for _, action := range client.Actions()[before[i]:] {
+			switch action.GetVerb() {
+			case "create", "update", "patch", "delete", "delete-collection":
+				return fmt.Errorf("expected a read-only reconcile, got %s for %s/%s",
+					action.GetVerb(), action.GetResource().Resource, action.GetSubresource())
+			}
+		}
+	}
+	return nil
+}
+
+func TestNoopBenchmarkWaitsForStatusCache(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	c, ctx := tt.c, t.Context()
+	ras := c.raClient.K8sV1().RouteAdvertisements()
+	writes := versionStatusWrites(c.raClient.(*rafake.Clientset))
+	ra, err := ras.Get(ctx, "ra", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	store := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	g.Expect(store.Add(ra)).To(gomega.Succeed())
+	c.raLister = ralisters.NewRouteAdvertisementsLister(store)
+	c.pendingRA = newPendingWrites(store)
+
+	ready := make(chan error, 1)
+	go func() { ready <- prepareNoopReconcile(ctx, c, "ra") }()
+	g.Eventually(func() bool { return c.pendingRA.waiting("ra") }).Should(gomega.BeTrue())
+	g.Consistently(ready, 100*time.Millisecond).ShouldNot(gomega.Receive())
+	current, err := ras.Get(ctx, "ra", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(store.Update(current)).To(gomega.Succeed())
+	g.Eventually(ready).Should(gomega.Receive(gomega.Succeed()))
+	g.Expect(writes()).To(gomega.Equal(1))
 }
