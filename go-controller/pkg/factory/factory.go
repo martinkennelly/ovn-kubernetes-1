@@ -47,6 +47,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilwait "k8s.io/apimachinery/pkg/util/wait"
 	informerfactory "k8s.io/client-go/informers"
 	certificatesinformers "k8s.io/client-go/informers/certificates/v1"
@@ -2150,7 +2151,7 @@ func getEndpointSliceSelector() func(options *metav1.ListOptions) {
 	return endpointSliceSelector
 }
 
-// routeAdvertisementsNADIndex indexes NADs by their RouteAdvertisements references.
+// routeAdvertisementsNADIndex indexes NADs by their RouteAdvertisements references and intents.
 const routeAdvertisementsNADIndex = "route-advertisements"
 
 // NADIndexers returns the indexes used by the NAD informers. The
@@ -2165,27 +2166,36 @@ func NADIndexers() cache.Indexers {
 	return indexers
 }
 
-// nadRouteAdvertisementsIndex indexes each NAD under the RA names recorded in
-// its annotation. These annotations reflect selection resolved by the RA
-// controller, so consumers do not need to evaluate RA network selectors again.
-// The informer cache maintains the index as NADs change or are deleted.
 func nadRouteAdvertisementsIndex(obj interface{}) ([]string, error) {
-	nad := obj.(*nadapi.NetworkAttachmentDefinition)
-	annotation := nad.Annotations[types.OvnRouteAdvertisementsKey]
-	if annotation == "" {
-		return nil, nil
-	}
-	var names []string
-	if err := json.Unmarshal([]byte(annotation), &names); err != nil {
-		// Invalid annotations must not break informer cache updates. Network
-		// reconciliation reports the error and retries the network.
-		klog.Errorf("Failed to index route advertisements for NAD %s/%s: %v", nad.Namespace, nad.Name, err)
-		return nil, nil
-	}
-	return names, nil
+	return NADRouteAdvertisementNames(obj.(*nadapi.NetworkAttachmentDefinition)), nil
 }
 
-// GetNADsForRouteAdvertisement returns the NADs referencing raName.
+// NADRouteAdvertisementNames returns the union of the NAD's references and
+// intent keys. Parse independently so a malformed annotation cannot hide
+// valid entries from the other annotation or disrupt informer updates.
+func NADRouteAdvertisementNames(nad *nadapi.NetworkAttachmentDefinition) []string {
+	var refs []string
+	if raw := nad.Annotations[types.OvnRouteAdvertisementsKey]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &refs); err != nil {
+			klog.Errorf("Failed to index route advertisement references for NAD %s/%s: %v", nad.Namespace, nad.Name, err)
+			refs = nil
+		}
+	}
+	var intents map[string]util.RouteAdvertisementsIntent
+	if raw := nad.Annotations[types.OvnRouteAdvertisementsIntentKey]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &intents); err != nil {
+			klog.Errorf("Failed to index route advertisement intents for NAD %s/%s: %v", nad.Namespace, nad.Name, err)
+			intents = nil
+		}
+	}
+	names := sets.New(refs...)
+	for name := range intents {
+		names.Insert(name)
+	}
+	return names.UnsortedList()
+}
+
+// GetNADsForRouteAdvertisement returns the NADs with a reference or intent for raName.
 // Returned NADs are read-only objects from the informer cache.
 func GetNADsForRouteAdvertisement(indexer cache.Indexer, raName string) ([]*nadapi.NetworkAttachmentDefinition, error) {
 	if !util.IsRouteAdvertisementsEnabled() {
