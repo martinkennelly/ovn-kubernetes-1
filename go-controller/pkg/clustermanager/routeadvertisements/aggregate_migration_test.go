@@ -30,6 +30,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
 type migrationFRRClient struct {
@@ -52,6 +53,7 @@ func TestAggregateMigrationResumesWithFreshReloads(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")
 	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
 	tt.useTypedPeeringTemplate()
 	ctx, c := t.Context(), tt.c
 	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
@@ -254,6 +256,7 @@ func TestAggregateMigrationResumesWithPrunedRevisionStatus(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")
 	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
 	tt.useTypedPeeringTemplate()
 	ctx, c := t.Context(), tt.c
 	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
@@ -313,6 +316,7 @@ func TestAggregateMigrationRemembersAnEmptyLegacyGroup(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")
 	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
 	tt.useTypedPeeringTemplate()
 	ctx, c := t.Context(), tt.c
 	ras := tt.fakeClientset.RouteAdvertisementsClient.K8sV1().RouteAdvertisements()
@@ -340,6 +344,7 @@ func TestAggregateMigrationRestartsWithASeparateLegacyOwner(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")
 	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
 	tt.useTypedPeeringTemplate()
 	tt.setMigrationState(map[string]string{migrationPhaseKey: migrationDone})
 	tt.allowFRRDryRunWrites()
@@ -369,6 +374,7 @@ func TestAggregateRestartRetainsRoutesUntilInputsReturn(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")
 	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
 	tt.useTypedPeeringTemplate()
 	tt.allowFRRDryRunWrites()
 	ctx, c := t.Context(), tt.c
@@ -424,6 +430,7 @@ func TestAggregateRestartWithPendingLegacyRA(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")
 	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
 	tt.useTypedPeeringTemplate()
 	tt.allowFRRDryRunWrites()
 	ctx, c := t.Context(), tt.c

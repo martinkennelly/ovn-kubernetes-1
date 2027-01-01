@@ -112,13 +112,13 @@ func aggregateAdvertisementSupported(ra *ratypes.RouteAdvertisements) bool {
 }
 
 // aggregateFragments restricts shared publication to the pod-network unicast
-// case. Template-authored raw blocks and EVPN retain their legacy objects.
-func (c *Controller) aggregateFragments(ra *ratypes.RouteAdvertisements, configs []*frrtypes.FRRConfiguration) (map[aggregateKey]*frrtypes.FRRConfiguration, bool, error) {
-	if ra != nil && !aggregateAdvertisementSupported(ra) {
+// case for networks that do not require the node's single-owner readiness index.
+func (c *Controller) aggregateFragments(ra *ratypes.RouteAdvertisements, result *frrGenerationResult) (map[aggregateKey]*frrtypes.FRRConfiguration, bool, error) {
+	if ra != nil && (!aggregateAdvertisementSupported(ra) || result.requiresOwnerLabel) {
 		return nil, false, nil
 	}
-	fragments := make(map[aggregateKey]*frrtypes.FRRConfiguration, len(configs))
-	for _, cfg := range configs {
+	fragments := make(map[aggregateKey]*frrtypes.FRRConfiguration, len(result.frrConfigs))
+	for _, cfg := range result.frrConfigs {
 		owner, templateAndNode, ok := strings.Cut(cfg.Annotations[types.OvnRouteAdvertisementsKey], "/")
 		key, valid := aggregateKeyFromString(cfg.Namespace + "/" + templateAndNode)
 		if !ok || !valid || ra == nil || owner != ra.Name {
@@ -212,7 +212,7 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 	legacyRAs := sets.New[string]()
 	for _, ra := range ras {
 		result := c.generateFRRConfigurations(ctx, ra)
-		fragments, supported, err := c.aggregateFragments(ra, result.frrConfigs)
+		fragments, supported, err := c.aggregateFragments(ra, &result)
 		if !supported && err == nil {
 			legacyRAs.Insert(ra.Name)
 		}
@@ -456,7 +456,7 @@ func (c *Controller) submitAggregate(
 	if hold != nil && ra != nil && result.failureError() != nil {
 		return false, hold
 	}
-	fragments, supported, err := c.aggregateFragments(ra, result.frrConfigs)
+	fragments, supported, err := c.aggregateFragments(ra, result)
 	if err != nil {
 		return false, err
 	}
