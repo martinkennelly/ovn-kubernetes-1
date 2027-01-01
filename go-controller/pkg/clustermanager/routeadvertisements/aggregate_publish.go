@@ -30,6 +30,7 @@ const (
 	aggregateGroupLabel  = "k8s.ovn.org/route-advertisements-group"
 	aggregateTemplateKey = "k8s.ovn.org/route-advertisements-template"
 	aggregateShardKey    = "k8s.ovn.org/route-advertisements-shard"
+	aggregateOwnersKey   = "k8s.ovn.org/route-advertisements-owners"
 	aggregateNodeKey     = "k8s.ovn.org/route-advertisements-node-name"
 )
 
@@ -104,6 +105,17 @@ func planAggregateShards(
 			},
 		},
 		Spec: spec,
+	}
+	// Keep a group-wide inventory on each shard. A partial write can leave
+	// more than one inventory on disk; recovery uses their union.
+	owners := sets.New[string]()
+	for _, fragment := range fragments {
+		if owner := fragment.Labels[types.OvnRouteAdvertisementsKey]; owner != "" {
+			owners.Insert(owner)
+		}
+	}
+	if len(owners) != 0 {
+		desired.Annotations[aggregateOwnersKey] = strings.Join(sets.List(owners), ",")
 	}
 	return shardFRRConfiguration(desired, fragments, existing)
 }

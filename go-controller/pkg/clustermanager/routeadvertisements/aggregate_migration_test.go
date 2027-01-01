@@ -21,6 +21,7 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
@@ -386,8 +387,11 @@ func TestAggregateRestartRetainsRoutesUntilInputsReturn(t *testing.T) {
 	g.Expect(templates.Delete(ctx, key.template, metav1.DeleteOptions{})).To(gomega.Succeed())
 	tt.waitForFRRCache()
 	c.aggregate = c.newAggregateController()
-	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.MatchError(gomega.ContainSubstring("no FRRConfigurations selected")))
-	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.MatchError(errAggregateInProgress))
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.aggregate.store.groupHold(key)).To(gomega.MatchError(gomega.ContainSubstring("no FRRConfigurations selected")))
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+	tt.expectRAStatus(false, true)
 	whileMissing, err := c.readAggregateShards(ctx, key)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(whileMissing).To(gomega.Equal(before))
@@ -407,13 +411,51 @@ func TestAggregateRestartRetainsRoutesUntilInputsReturn(t *testing.T) {
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	tt.waitForFRRCache()
 	tt.updateNodeSubnets("node", `{"default":"1.1.9.0/24"}`)
-	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+	g.Expect(c.aggregate.store.groupHold(key)).To(gomega.Succeed())
 	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
 	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
 	tt.expectRAStatus(true, false)
 	after, err := c.readAggregateShards(ctx, key)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(after[0].Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"1.1.9.0/24"}))
+}
+
+func TestAggregateRestartWithPendingLegacyRA(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	config.OVNKubernetesFeature.EnableEVPN = false
+	tt.useTypedPeeringTemplate()
+	tt.allowFRRDryRunWrites()
+	ctx, c := t.Context(), tt.c
+	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+
+	pending := (&testRA{Name: "pending", SelectsDefault: true, AdvertiseEgressIPs: true,
+		NodeSelector: map[string]string{"unmatched": "true"}}).RouteAdvertisements()
+	ras := c.raClient.K8sV1().RouteAdvertisements()
+	_, err := ras.Create(ctx, pending, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Eventually(func() error { _, err := c.raLister.Get(pending.Name); return err }).Should(gomega.Succeed())
+
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.reconcile(ctx, pending.Name)).To(gomega.Succeed())
+	current, err := ras.Get(ctx, pending.Name, metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	condition := meta.FindStatusCondition(current.Status.Conditions, conditionTypeAccepted)
+	g.Expect(condition).NotTo(gomega.BeNil())
+	g.Expect(condition.Reason).To(gomega.Equal("ConfigurationPending"))
+	g.Expect(condition.Message).To(gomega.ContainSubstring("no nodes selected"))
+
+	tt.updateNodeSubnets("node", `{"default":"1.1.9.0/24"}`)
+	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+	shards, err := c.readAggregateShards(ctx, key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(shards[0].Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"1.1.9.0/24"}))
 }
 
 func (tt *frrReconcileTest) setMigrationState(data map[string]string) {
