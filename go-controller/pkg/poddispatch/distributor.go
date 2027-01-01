@@ -38,9 +38,14 @@ type Distributor struct {
 	handlers map[string]*registration
 }
 
+const startupEventLimit = 4096
+
 type registration struct {
-	mu      sync.RWMutex
-	handler cache.ResourceEventHandler
+	mu       sync.RWMutex
+	handler  cache.ResourceEventHandler
+	pending  []Event
+	overflow bool
+	stopped  bool
 }
 
 func New(wf *factory.WatchFactory, recipients Recipients) *Distributor {
@@ -71,15 +76,12 @@ func (d *Distributor) Stop() {
 }
 
 // Register publishes the registration before taking its startup snapshot.
-// Events for this network wait for startup sync and initial adds to finish.
-// Other registrations can start independently.
+// Events for this network queue until startup sync and initial adds finish.
+// During that time dispatch can continue to other registrations.
 func (d *Distributor) Register(ctx context.Context, network string, handler cache.ResourceEventHandler,
 	syncExisting func(context.Context, []interface{}) error,
 ) (func(), error) {
 	entry := &registration{}
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
 	d.mu.Lock()
 	if _, exists := d.handlers[network]; exists {
 		d.mu.Unlock()
@@ -96,42 +98,102 @@ func (d *Distributor) Register(ctx context.Context, network string, handler cach
 		}
 	}
 
+	stop := func() {
+		entry.mu.Lock()
+		entry.stopped = true
+		entry.handler = nil
+		entry.pending = nil
+		entry.mu.Unlock()
+		remove()
+	}
+
+	delivered := make(map[cache.ObjectName]*corev1.Pod)
+	for {
+		err := d.syncStartupPods(ctx, network, handler, syncExisting, delivered)
+		if err != nil {
+			stop()
+			return nil, fmt.Errorf("initial pod sync for network %q: %w", network, err)
+		}
+		for {
+			if err := ctx.Err(); err != nil {
+				stop()
+				return nil, fmt.Errorf("initial pod delivery for network %q: %w", network, err)
+			}
+			entry.mu.Lock()
+			pending, overflow := entry.pending, entry.overflow
+			entry.pending, entry.overflow = nil, false
+			if len(pending) == 0 && !overflow {
+				entry.handler = handler
+				entry.mu.Unlock()
+				return stop, nil
+			}
+			entry.mu.Unlock()
+			if overflow {
+				// The next snapshot covers changes that could not be
+				// buffered. New events queue while it is being taken.
+				break
+			}
+			for _, event := range pending {
+				deliverToHandler(handler, event)
+				if event.New == nil {
+					delete(delivered, podKey(event.Old))
+				} else {
+					delivered[podKey(event.New)] = event.New
+				}
+			}
+		}
+	}
+}
+
+func podKey(pod *corev1.Pod) cache.ObjectName {
+	return cache.NewObjectName(pod.Namespace, pod.Name)
+}
+
+// An overflow can occur after initial callbacks have run. Reconcile the new
+// snapshot with those callbacks as well as rerunning the full startup sync.
+func (d *Distributor) syncStartupPods(
+	ctx context.Context, network string, handler cache.ResourceEventHandler,
+	syncExisting func(context.Context, []interface{}) error, delivered map[cache.ObjectName]*corev1.Pod,
+) error {
 	pods, err := d.watchFactory.GetAllPods()
 	if err != nil {
-		remove()
-		return nil, err
+		return err
 	}
-	// Give sync the full snapshot, as WatchResource does. The controller also
-	// uses this pass to clean up stale allocations or logical ports.
 	items := make([]interface{}, 0, len(pods))
 	for _, pod := range pods {
 		items = append(items, pod)
 	}
-	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, time.Minute, true, func(context.Context) (bool, error) {
+	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, time.Minute, true, func(context.Context) (bool, error) {
 		if err := syncExisting(ctx, items); err != nil {
 			klog.Warningf("Initial pod sync for network %q failed and will retry: %v", network, err)
 			return false, nil
 		}
 		return true, nil
-	})
-	if err != nil {
-		remove()
-		return nil, fmt.Errorf("initial pod sync for network %q: %w", network, err)
+	}); err != nil {
+		return err
 	}
+
+	selected := make(map[cache.ObjectName]*corev1.Pod)
 	for _, pod := range pods {
 		targets := d.recipients(Event{New: pod})
 		if targets == nil || targets.Has(network) {
-			handler.OnAdd(pod, false)
+			selected[podKey(pod)] = pod
 		}
 	}
-	entry.handler = handler
-
-	return func() {
-		entry.mu.Lock()
-		defer entry.mu.Unlock()
-		entry.handler = nil
-		remove()
-	}, nil
+	for key, old := range delivered {
+		if current := selected[key]; current == nil || current.UID != old.UID {
+			handler.OnDelete(old)
+		}
+	}
+	clear(delivered)
+	for _, pod := range pods {
+		key := podKey(pod)
+		if selected[key] != nil {
+			handler.OnAdd(pod, false)
+			delivered[key] = pod
+		}
+	}
+	return nil
 }
 
 func (d *Distributor) dispatch(event Event) {
@@ -158,16 +220,36 @@ func (d *Distributor) dispatch(event Event) {
 
 func (r *registration) deliver(event Event) {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if r.handler == nil {
+	if r.handler != nil {
+		defer r.mu.RUnlock()
+		deliverToHandler(r.handler, event)
 		return
 	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.stopped:
+	case r.handler != nil:
+		// Startup completed between acquiring the two locks.
+		deliverToHandler(r.handler, event)
+	case r.overflow:
+	case len(r.pending) == startupEventLimit:
+		r.pending = nil
+		r.overflow = true
+	default:
+		r.pending = append(r.pending, event)
+	}
+}
+
+func deliverToHandler(handler cache.ResourceEventHandler, event Event) {
 	switch {
 	case event.New == nil:
-		r.handler.OnDelete(event.Old)
+		handler.OnDelete(event.Old)
 	case event.Old == nil:
-		r.handler.OnAdd(event.New, false)
+		handler.OnAdd(event.New, false)
 	default:
-		r.handler.OnUpdate(event.Old, event.New)
+		handler.OnUpdate(event.Old, event.New)
 	}
 }
