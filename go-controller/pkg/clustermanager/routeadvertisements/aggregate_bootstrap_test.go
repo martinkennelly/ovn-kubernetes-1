@@ -48,6 +48,7 @@ func TestAggregateBootstrapReplaysDeletedOwner(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0", generatedFRRConfig("old", "old-node", true))
 	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
 	tt.useTypedPeeringTemplate()
 	tt.allowFRRDryRunWrites()
 	ctx, c := t.Context(), tt.c
@@ -111,6 +112,7 @@ func TestAggregateRestartHoldsUnfencedLegacyHandoff(t *testing.T) {
 			g := gomega.NewWithT(t)
 			tt := newFRRReconcileTest(t, g, "eth0")
 			config.OVNKubernetesFeature.EnableEVPN = false
+			config.Default.Transport = types.NetworkTransportNoOverlay
 			tt.useTypedPeeringTemplate()
 			tt.allowFRRDryRunWrites()
 			ctx, c := t.Context(), tt.c

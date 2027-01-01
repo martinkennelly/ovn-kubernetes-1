@@ -596,6 +596,9 @@ func (c *Controller) reconcileRouteAdvertisements(ctx context.Context, name stri
 // other routes could not be generated.
 type frrGenerationResult struct {
 	frrConfigs []*frrtypes.FRRConfiguration
+	// Overlay readiness needs the node's single-owner FRR index. One such
+	// network keeps every export from the same RA on the legacy publisher.
+	requiresOwnerLabel bool
 	// Selected NADs keep their RA references during partial failures. An empty
 	// set withdraws this RA's references after its FRR cleanup succeeds.
 	nads []*nadtypes.NetworkAttachmentDefinition
@@ -771,8 +774,13 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		networkName := util.GetAnnotatedNetworkName(nad)
 		network := c.nm.GetNetwork(networkName)
 		if network == nil {
-			// network not yet known by network manager, skip
+			// Until we know the transport, keep any other exports for this
+			// RA attributable through the node's single-owner index.
+			result.requiresOwnerLabel = true
 			continue
+		}
+		if network.Transport() != types.NetworkTransportNoOverlay && network.Transport() != types.NetworkTransportEVPN {
+			result.requiresOwnerLabel = true
 		}
 		if networkSet.Has(networkName) {
 			continue

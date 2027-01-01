@@ -15,11 +15,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
 func TestShardedFRRAggregateKeepsOtherVRFsOnWithdrawal(t *testing.T) {
@@ -42,7 +43,7 @@ func TestShardedFRRAggregateKeepsOtherVRFsOnWithdrawal(t *testing.T) {
 	store := newAggregateStore()
 	owner := func(index int) fragmentOwner {
 		name := fmt.Sprintf("ra-%d", index)
-		return fragmentOwner{name: name, uid: types.UID(name), generation: 1}
+		return fragmentOwner{name: name, uid: ktypes.UID(name), generation: 1}
 	}
 	var workers sync.WaitGroup
 	for _, start := range []int{0, 1} {
@@ -124,6 +125,7 @@ func TestAggregateReconcilePublishesBeforeAcknowledgingRA(t *testing.T) {
 	g := gomega.NewWithT(t)
 	tt := newFRRReconcileTest(t, g, "eth0")
 	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
 	c := tt.c
 	c.aggregate = c.newAggregateController()
 
