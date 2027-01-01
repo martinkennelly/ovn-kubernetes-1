@@ -257,6 +257,22 @@ func (s *aggregateStore) admitted(key aggregateKey) aggregateSnapshot {
 	return aggregateSnapshot{}
 }
 
+func (s *aggregateStore) admittedConfigurations(name string) []*frrtypes.FRRConfiguration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys := sets.KeySet(s.byRA[name].fragments).Union(sets.KeySet(s.waiting[name]))
+	var configs []*frrtypes.FRRConfiguration
+	for key := range keys {
+		for _, fragment := range s.byKey[key].published.fragments {
+			if fragment.owner.name == name {
+				configs = append(configs, fragment.config)
+				break
+			}
+		}
+	}
+	return configs
+}
+
 func (s *aggregateStore) invalidate(key aggregateKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

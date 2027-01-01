@@ -502,6 +502,7 @@ func (c *Controller) submitAggregate(
 		return false, errAggregateInProgress
 	}
 	if len(failures) != 0 {
+		c.recordFRRConfigurationMetrics(name, nil, true)
 		result.failedFRRUpdate = true
 		return false, &nodeGenerationError{errs: failures}
 	}
