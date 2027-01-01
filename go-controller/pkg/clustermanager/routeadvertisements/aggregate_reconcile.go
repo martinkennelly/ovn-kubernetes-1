@@ -107,8 +107,12 @@ func ownerForRA(name string, ra *ratypes.RouteAdvertisements) fragmentOwner {
 	return owner
 }
 
+func podNetworkOnly(ra *ratypes.RouteAdvertisements) bool {
+	return slices.Equal(ra.Spec.Advertisements, []ratypes.AdvertisementType{ratypes.PodNetwork})
+}
+
 func aggregateAdvertisementSupported(ra *ratypes.RouteAdvertisements) bool {
-	return slices.Equal(ra.Spec.Advertisements, []ratypes.AdvertisementType{ratypes.PodNetwork}) && !util.IsEVPNEnabled()
+	return podNetworkOnly(ra) && !util.IsEVPNEnabled()
 }
 
 // aggregateFragments restricts shared publication to the pod-network unicast
@@ -218,9 +222,12 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		}
 		failure := errors.Join(result.failureError(), err)
 		if failure != nil || !supported {
-			// Even a legacy-only RA may have changed mode since an
-			// older shard was published without an owner inventory.
-			keys := publishedOwners[ra.Name].Union(unattributed)
+			keys := publishedOwners[ra.Name]
+			// An RA still on its original, non-PodNetwork-only spec
+			// could never have contributed to an older shard.
+			if ra.Generation != 1 || podNetworkOnly(ra) {
+				keys = keys.Union(unattributed)
+			}
 			for key := range keys {
 				if !supported && err == nil {
 					store.hold(key, ra.Name, fmt.Errorf("%w for %s: RouteAdvertisements %s: %w",
