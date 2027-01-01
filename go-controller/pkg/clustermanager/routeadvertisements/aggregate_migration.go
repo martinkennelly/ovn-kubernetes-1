@@ -271,6 +271,10 @@ func (c *Controller) migrateLegacyGroups(
 		if phase == migrationRetired || (len(legacy[key]) == 0 && phase != migrationRetiring) {
 			continue
 		}
+		if hold := store.groupHold(key); hold != nil {
+			pending = append(pending, hold)
+			continue
+		}
 		fragments := store.snapshot(key).fragments
 		desired := make([]*frrtypes.FRRConfiguration, 0, len(fragments))
 		for _, fragment := range fragments {

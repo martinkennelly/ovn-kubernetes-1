@@ -64,6 +64,7 @@ type aggregateStore struct {
 	byKey    map[aggregateKey]*aggregateGroup
 	waiting  map[string]map[aggregateKey]uint64
 	legacy   sets.Set[string]
+	holds    map[aggregateKey]map[string]error
 	runtime  map[string]string
 }
 
@@ -73,6 +74,7 @@ func newAggregateStore() *aggregateStore {
 		byKey:   make(map[aggregateKey]*aggregateGroup),
 		waiting: make(map[string]map[aggregateKey]uint64),
 		runtime: make(map[string]string),
+		holds:   make(map[aggregateKey]map[string]error),
 	}
 }
 
@@ -184,6 +186,47 @@ func (s *aggregateStore) remember(key aggregateKey) {
 	}
 }
 
+// hold is only used while rebuilding the store. The live controller can
+// release these holds after successful generation or owner deletion.
+func (s *aggregateStore) hold(key aggregateKey, name string, err error) {
+	if s.holds[key] == nil {
+		s.holds[key] = make(map[string]error)
+	}
+	s.holds[key][name] = err
+}
+
+func (s *aggregateStore) groupHold(key aggregateKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return errors.Join(slices.Collect(maps.Values(s.holds[key]))...)
+}
+
+func (s *aggregateStore) ownerHold(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for _, owners := range s.holds {
+		if err := owners[name]; err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *aggregateStore) releaseHold(name string) []aggregateKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var released []aggregateKey
+	for key, owners := range s.holds {
+		delete(owners, name)
+		if len(owners) == 0 {
+			delete(s.holds, key)
+			released = append(released, key)
+		}
+	}
+	return released
+}
+
 func (s *aggregateStore) manages(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -247,6 +290,14 @@ func (s *aggregateStore) outcome(name string) (bool, []error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	waiting := s.waiting[name]
+	var holds []error
+	for key := range waiting {
+		holds = append(holds, slices.Collect(maps.Values(s.holds[key]))...)
+	}
+	if len(holds) != 0 {
+		// The hold owner will requeue this group when it can be rebuilt.
+		return false, holds
+	}
 	for key, revision := range waiting {
 		group := s.byKey[key]
 		// A newer desired revision can change whether this fragment is still

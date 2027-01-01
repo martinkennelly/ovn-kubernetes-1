@@ -34,7 +34,10 @@ const (
 	aggregateStateInterval = 15 * time.Second
 )
 
-var errAggregateInProgress = errors.New("waiting for FRRConfiguration aggregate publication")
+var (
+	errAggregateInProgress = errors.New("waiting for FRRConfiguration aggregate publication")
+	errAggregateHeld       = errors.New("retaining published FRRConfiguration shards")
+)
 
 type aggregateController struct {
 	store   *aggregateStore
@@ -103,10 +106,14 @@ func ownerForRA(name string, ra *ratypes.RouteAdvertisements) fragmentOwner {
 	return owner
 }
 
+func aggregateAdvertisementSupported(ra *ratypes.RouteAdvertisements) bool {
+	return slices.Equal(ra.Spec.Advertisements, []ratypes.AdvertisementType{ratypes.PodNetwork}) && !util.IsEVPNEnabled()
+}
+
 // aggregateFragments restricts shared publication to the pod-network unicast
 // case. Template-authored raw blocks and EVPN retain their legacy objects.
 func (c *Controller) aggregateFragments(ra *ratypes.RouteAdvertisements, configs []*frrtypes.FRRConfiguration) (map[aggregateKey]*frrtypes.FRRConfiguration, bool, error) {
-	if ra != nil && (!slices.Equal(ra.Spec.Advertisements, []ratypes.AdvertisementType{ratypes.PodNetwork}) || util.IsEVPNEnabled()) {
+	if ra != nil && !aggregateAdvertisementSupported(ra) {
 		return nil, false, nil
 	}
 	fragments := make(map[aggregateKey]*frrtypes.FRRConfiguration, len(configs))
@@ -181,32 +188,49 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		}
 	}
 
-	published := make(map[aggregateKey]struct{})
+	store := newAggregateStore()
+	publishedOwners := make(map[string]sets.Set[aggregateKey])
+	unattributed := sets.New[aggregateKey]()
 	for _, cfg := range current {
-		if key, ok := aggregateKeyFromShard(cfg); ok {
-			published[key] = struct{}{}
+		key, ok := aggregateKeyFromShard(cfg)
+		if !ok {
+			continue
+		}
+		store.remember(key)
+		if inventory := cfg.Annotations[aggregateOwnersKey]; inventory != "" {
+			for name := range strings.SplitSeq(inventory, ",") {
+				if publishedOwners[name] == nil {
+					publishedOwners[name] = sets.New[aggregateKey]()
+				}
+				publishedOwners[name].Insert(key)
+			}
+		} else {
+			unattributed.Insert(key)
 		}
 	}
-	store := newAggregateStore()
 	legacyRAs := sets.New[string]()
 	for _, ra := range ras {
 		result := c.generateFRRConfigurations(ctx, ra)
-		// An existing aggregate cannot be replaced from an incomplete read.
-		if err := result.failureError(); err != nil && len(published) != 0 {
-			return fmt.Errorf("cannot rebuild aggregate ownership for RouteAdvertisements %s: %w", ra.Name, err)
-		}
 		fragments, supported, err := c.aggregateFragments(ra, result.frrConfigs)
-		if err != nil {
-			return err
+		if !supported && err == nil {
+			legacyRAs.Insert(ra.Name)
+		}
+		if failure := errors.Join(result.failureError(), err); failure != nil {
+			keys := publishedOwners[ra.Name]
+			if slices.Contains(ra.Spec.Advertisements, ratypes.PodNetwork) {
+				// Older shards cannot tell us which pod-network owners
+				// contributed. Preserve those groups until inputs return.
+				keys = keys.Union(unattributed)
+			}
+			for key := range keys {
+				store.hold(key, ra.Name, fmt.Errorf("%w for %s until RouteAdvertisements %s can regenerate: %w",
+					errAggregateHeld, key, ra.Name, failure))
+			}
+			continue
 		}
 		if supported {
 			store.replace(ownerForRA(ra.Name, ra), fragments)
-		} else {
-			legacyRAs.Insert(ra.Name)
 		}
-	}
-	for key := range published {
-		store.remember(key)
 	}
 	legacy, err := c.migrateLegacyGroups(ctx, state, current, store, legacyRAs, inputs)
 	if err != nil {
@@ -244,6 +268,9 @@ func (c *Controller) reconcileAggregate(ctx context.Context, value string) error
 		return fmt.Errorf("invalid aggregate key %q", value)
 	}
 	store := c.aggregate.store
+	if store.groupHold(key) != nil {
+		return nil
+	}
 	snapshot := store.snapshot(key)
 	if snapshot.revision == 0 {
 		// Recover an externally created orphan and clean it up safely.
@@ -425,6 +452,11 @@ func (c *Controller) submitAggregate(
 		return false, err
 	}
 	store := aggregate.store
+	if hold := store.ownerHold(name); hold != nil && ra != nil {
+		if result.failureError() != nil {
+			return false, hold
+		}
+	}
 	if !supported {
 		if store.manages(name) {
 			result.failedFRRUpdate = true
@@ -439,13 +471,20 @@ func (c *Controller) submitAggregate(
 			delete(fragments, key)
 		}
 	}
-	if len(fragments) == 0 && !store.manages(name) {
+	if len(fragments) == 0 && !store.manages(name) && store.ownerHold(name) == nil {
 		return c.updateFRRConfigurations(ctx, name, result)
 	}
-	for _, key := range store.replace(ownerForRA(name, ra), fragments) {
+	changed := store.replace(ownerForRA(name, ra), fragments)
+	changed = append(changed, store.releaseHold(name)...)
+	for _, key := range changed {
 		aggregate.queue.Reconcile(key.String())
 	}
 	ready, failures := store.outcome(name)
+	for _, failure := range failures {
+		if errors.Is(failure, errAggregateHeld) {
+			return false, errors.Join(failures...)
+		}
+	}
 	if !ready {
 		return false, errAggregateInProgress
 	}

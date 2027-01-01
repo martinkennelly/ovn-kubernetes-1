@@ -503,6 +503,10 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 
 	generated := c.generateFRRConfigurations(ctx, ra)
 	_, err = c.reconcileRouteAdvertisements(ctx, name, ra, &generated)
+	if errors.Is(err, errAggregateHeld) {
+		generated.err = errors.Join(generated.err, err)
+		err = nil
+	}
 	if errors.Is(err, errAggregateInProgress) {
 		result = reconcileResultPending
 		return nil
@@ -561,6 +565,9 @@ func (c *Controller) reconcileRouteAdvertisements(ctx context.Context, name stri
 		updates, nadErr = c.getNADUpdates(name, intent, result.nads)
 	}
 	hadFRRUpdates, frrErr := c.submitAggregate(ctx, name, ra, result)
+	if errors.Is(frrErr, errAggregateHeld) {
+		return hadFRRUpdates, frrErr
+	}
 	if frrErr != nil {
 		local, ok := frrErr.(*nodeGenerationError)
 		if !ok || len(result.nads) == 0 || result.vtepErr != nil || nadErr != nil {
