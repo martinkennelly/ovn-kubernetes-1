@@ -195,6 +195,7 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 
 	store := newAggregateStore()
 	publishedOwners := make(map[string]sets.Set[aggregateKey])
+	attributed := sets.New[aggregateKey]()
 	unattributed := sets.New[aggregateKey]()
 	for _, cfg := range current {
 		key, ok := aggregateKeyFromShard(cfg)
@@ -203,6 +204,7 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		}
 		store.remember(key)
 		if inventory := cfg.Annotations[aggregateOwnersKey]; inventory != "" {
+			attributed.Insert(key)
 			for name := range strings.SplitSeq(inventory, ",") {
 				if publishedOwners[name] == nil {
 					publishedOwners[name] = sets.New[aggregateKey]()
@@ -214,11 +216,14 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		}
 	}
 	legacyRAs := sets.New[string]()
+	pendingRAs := sets.New[string]()
 	for _, ra := range ras {
 		result := c.generateFRRConfigurations(ctx, ra)
 		fragments, supported, err := c.aggregateFragments(ra, &result)
 		if !supported && err == nil {
 			legacyRAs.Insert(ra.Name)
+		} else if errors.Is(result.err, errPending) {
+			pendingRAs.Insert(ra.Name)
 		}
 		failure := errors.Join(result.failureError(), err)
 		if failure != nil || !supported {
@@ -243,7 +248,17 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 			store.replace(ownerForRA(ra.Name, ra), fragments)
 		}
 	}
-	legacy, err := c.migrateLegacyGroups(ctx, state, current, store, legacyRAs, inputs)
+	legacyCanCoexist := func(key aggregateKey, name string) bool {
+		if legacyRAs.Has(name) {
+			return true
+		}
+		// A pending RA can have a per-owner object beside a shard even if
+		// generation stopped before discovering its publication mode.
+		// A complete inventory must place that object outside the aggregate.
+		return pendingRAs.Has(name) && attributed.Has(key) && !unattributed.Has(key) &&
+			!publishedOwners[name].Has(key)
+	}
+	legacy, err := c.migrateLegacyGroups(ctx, state, current, store, legacyCanCoexist, inputs)
 	if err != nil {
 		return err
 	}

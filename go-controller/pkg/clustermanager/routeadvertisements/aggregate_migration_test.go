@@ -6,6 +6,7 @@ package routeadvertisements
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -30,7 +31,9 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
 type migrationFRRClient struct {
@@ -484,6 +487,70 @@ func TestAggregateRestartWithPendingLegacyRA(t *testing.T) {
 			g.Expect(tt.generatedConfigs(pending.Name)).To(gomega.BeEmpty())
 		})
 	}
+}
+
+func TestAggregateRestartWithPendingPerOwnerOutput(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	config.OVNKubernetesFeature.EnableEVPN = false
+	config.Default.Transport = types.NetworkTransportNoOverlay
+	config.Gateway.Mode = config.GatewayModeShared
+	tt.useTypedPeeringTemplate()
+	tt.setMigrationState(map[string]string{migrationPhaseKey: migrationDone})
+	tt.allowFRRDryRunWrites()
+	ctx, c := t.Context(), tt.c
+	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+
+	nm := &networkmanager.FakeNetworkManager{PrimaryNetworks: map[string]util.NetInfo{}}
+	c.nm = nm
+	network := util.GenerateCUDNNetworkName("blue")
+	tt.addNetwork(nm, &testNAD{Name: "blue", Namespace: "blue", Network: network,
+		Topology: types.Layer3Topology, Subnet: "1.3.0.0/16/24", Labels: map[string]string{"color": "blue"}})
+	tt.updateNodeSubnets("node", fmt.Sprintf(`{"default":"1.1.0.0/24",%q:"1.3.0.0/24"}`, network))
+
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+
+	overlay := (&testRA{Name: "overlay", AdvertisePods: true, NetworkSelector: map[string]string{"color": "blue"}}).RouteAdvertisements()
+	ras := c.raClient.K8sV1().RouteAdvertisements()
+	_, err := ras.Create(ctx, overlay, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Eventually(func() error { _, err := c.raLister.Get(overlay.Name); return err }).Should(gomega.Succeed())
+	g.Expect(c.reconcile(ctx, overlay.Name)).To(gomega.Succeed())
+	oldOutput := tt.generatedConfigs(overlay.Name)
+	g.Expect(oldOutput).To(gomega.HaveLen(1))
+	g.Expect(oldOutput["overlay/frrConfig/node"]).NotTo(gomega.BeNil())
+	tt.waitForFRRCache()
+
+	nads := c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("blue")
+	g.Expect(nads.Delete(ctx, "blue", metav1.DeleteOptions{})).To(gomega.Succeed())
+	g.Eventually(func() bool {
+		_, err := c.nadLister.NetworkAttachmentDefinitions("blue").Get("blue")
+		return apierrors.IsNotFound(err)
+	}).Should(gomega.BeTrue())
+
+	c.aggregate = c.newAggregateController()
+	g.Expect(c.bootstrapAggregatePublisher(ctx)).To(gomega.Succeed())
+	g.Expect(tt.generatedConfigs(overlay.Name)).To(gomega.Equal(oldOutput))
+
+	tt.updateNodeSubnets("node", `{"default":"1.1.9.0/24"}`)
+	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+	g.Expect(c.reconcile(ctx, "ra")).To(gomega.Succeed())
+	tt.expectRAStatus(true, false)
+	shards, err := c.readAggregateShards(ctx, key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(shards[0].Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"1.1.9.0/24"}))
+
+	g.Expect(c.reconcile(ctx, overlay.Name)).To(gomega.Succeed())
+	g.Expect(tt.generatedConfigs(overlay.Name)).To(gomega.BeEmpty())
+	current, err := ras.Get(ctx, overlay.Name, metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	condition := meta.FindStatusCondition(current.Status.Conditions, conditionTypeAccepted)
+	g.Expect(condition).NotTo(gomega.BeNil())
+	g.Expect(condition.Reason).To(gomega.Equal("ConfigurationPending"))
+	g.Expect(condition.Message).To(gomega.ContainSubstring("no networks selected"))
 }
 
 func (tt *frrReconcileTest) setMigrationState(data map[string]string) {
