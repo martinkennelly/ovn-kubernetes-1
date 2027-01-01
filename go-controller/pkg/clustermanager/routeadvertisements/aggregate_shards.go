@@ -9,8 +9,11 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
+
+	"k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -55,6 +58,7 @@ type aggregateShard struct {
 	// Keep the full template settings while merging contributions. Each
 	// published object then carries only the settings that it needs.
 	fragments *frrtypes.FRRConfiguration
+	owners    []string
 	object    *frrtypes.FRRConfiguration
 }
 
@@ -88,28 +92,44 @@ func appendShardFragment(
 	desired *frrtypes.FRRConfiguration,
 	number int,
 	shard *aggregateShard,
-	fragment *frrtypes.FRRConfiguration,
+	fragment aggregateFragment,
 ) (*aggregateShard, error) {
-	inputs := []*frrtypes.FRRConfiguration{fragment}
 	if shard != nil {
 		// Skip a full shard before attempting to merge or encode it.
 		vrfs := sets.New[string]()
 		for _, router := range shard.fragments.Spec.BGP.Routers {
 			vrfs.Insert(router.VRF)
 		}
-		for _, router := range fragment.Spec.BGP.Routers {
+		for _, router := range fragment.config.Spec.BGP.Routers {
 			vrfs.Insert(router.VRF)
 		}
 		if len(vrfs) > aggregateRoutersPerShard {
 			return nil, nil
 		}
-		inputs = append(inputs, shard.fragments)
 	}
-	return buildAggregateShard(desired, number, inputs)
+	return buildAggregateShard(desired, number, []aggregateFragment{fragment}, shard)
 }
 
 // buildAggregateShard returns a nil shard and nil error when a placement does not fit.
-func buildAggregateShard(desired *frrtypes.FRRConfiguration, number int, inputs []*frrtypes.FRRConfiguration) (*aggregateShard, error) {
+func buildAggregateShard(
+	desired *frrtypes.FRRConfiguration, number int, fragments []aggregateFragment, previous *aggregateShard,
+) (*aggregateShard, error) {
+	inputs := aggregateFragmentConfigs(fragments)
+	var owners []string
+	if previous != nil {
+		inputs = append(inputs, previous.fragments)
+		owners = previous.owners
+	}
+	for _, fragment := range fragments {
+		owner := fragment.owner.name
+		if owner == "" {
+			continue
+		}
+		if fragment.owner.uid != "" {
+			owner += "/" + string(fragment.owner.uid)
+		}
+		owners = append(owners, owner)
+	}
 	spec, err := mergeFRRFragments(inputs)
 	if err != nil {
 		return nil, err
@@ -118,6 +138,14 @@ func buildAggregateShard(desired *frrtypes.FRRConfiguration, number int, inputs 
 		return nil, nil
 	}
 	object := aggregateShardObject(desired, number, spec)
+	if len(owners) != 0 {
+		object.Annotations[aggregateOwnersKey] = strings.Join(owners, ",")
+	}
+	// Metadata has a separate API limit and can fill a shard even when
+	// its merged routes fit. Try placing the remaining fragments elsewhere.
+	if validation.ValidateAnnotationsSize(object.Annotations) != nil {
+		return nil, nil
+	}
 	encoded, err := json.Marshal(object)
 	if err != nil {
 		return nil, err
@@ -125,7 +153,7 @@ func buildAggregateShard(desired *frrtypes.FRRConfiguration, number int, inputs 
 	if len(encoded) > aggregateShardBytes {
 		return nil, nil
 	}
-	return &aggregateShard{fragments: &frrtypes.FRRConfiguration{Spec: spec}, object: object}, nil
+	return &aggregateShard{fragments: &frrtypes.FRRConfiguration{Spec: spec}, owners: owners, object: object}, nil
 }
 
 // Shard complete rendered fragments. FRR-K8s resolves imports and BFD
@@ -133,7 +161,7 @@ func buildAggregateShard(desired *frrtypes.FRRConfiguration, number int, inputs 
 // with just the prefixes and imports for that shard.
 func shardFRRConfiguration(
 	desired *frrtypes.FRRConfiguration,
-	fragments []*frrtypes.FRRConfiguration,
+	fragments []aggregateFragment,
 	published map[int]*frrtypes.FRRConfiguration,
 ) (map[int]*frrtypes.FRRConfiguration, error) {
 	slots := map[int]*aggregateShard{0: nil}
@@ -143,7 +171,7 @@ func shardFRRConfiguration(
 		previousRoutes[number] = shardRoutes(object)
 	}
 	numbers := slices.Sorted(maps.Keys(slots))
-	try := func(number int, fragment *frrtypes.FRRConfiguration) (bool, error) {
+	try := func(number int, fragment aggregateFragment) (bool, error) {
 		built, err := appendShardFragment(desired, number, slots[number], fragment)
 		if built != nil {
 			slots[number] = built
@@ -151,10 +179,10 @@ func shardFRRConfiguration(
 		return built != nil, err
 	}
 
-	var pending []*frrtypes.FRRConfiguration
-	preferred := make(map[int][]*frrtypes.FRRConfiguration, len(published))
+	var pending []aggregateFragment
+	preferred := make(map[int][]aggregateFragment, len(published))
 	for _, fragment := range fragments {
-		routes := shardRoutes(fragment)
+		routes := shardRoutes(fragment.config)
 		position := slices.IndexFunc(numbers, func(number int) bool {
 			return previousRoutes[number].IsSuperset(routes)
 		})
@@ -173,7 +201,7 @@ func shardFRRConfiguration(
 		// Most publications keep almost every fragment in its previous shard.
 		// Merge and size that set once. If the new representation no longer
 		// fits, keep as many old placements as the budget allows.
-		built, err := buildAggregateShard(desired, number, inputs)
+		built, err := buildAggregateShard(desired, number, inputs, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -216,7 +244,8 @@ func shardFRRConfiguration(
 			return nil, err
 		}
 		if !fits {
-			return nil, fmt.Errorf("%w: FRR fragment exceeds the shard budget of %d routers or %d bytes", errConfig, aggregateRoutersPerShard, aggregateShardBytes)
+			return nil, fmt.Errorf("%w: FRR fragment exceeds a shard limit (%d routers, %d object bytes, %d annotation bytes)",
+				errConfig, aggregateRoutersPerShard, aggregateShardBytes, validation.TotalAnnotationSizeLimitB)
 		}
 		numbers = append(numbers, number)
 		slices.Sort(numbers)
@@ -225,10 +254,18 @@ func shardFRRConfiguration(
 	result := make(map[int]*frrtypes.FRRConfiguration, len(slots))
 	for number, shard := range slots {
 		if shard != nil {
+			// Canonicalize once, after placement. Preferred and pending
+			// fragments can arrive at the same shard in different orders.
+			if len(shard.owners) != 0 {
+				slices.Sort(shard.owners)
+				shard.object.Annotations[aggregateOwnersKey] = strings.Join(shard.owners, ",")
+			}
 			result[number] = shard.object
 		}
 	}
 	if result[0] == nil && (desired.Spec.Raw.Config != "" || len(desired.Spec.BGP.BFDProfiles) != 0) {
+		// This object carries settings shared by the group. It has no
+		// local fragments, so leave it unattributed on restart.
 		spec := desired.Spec
 		spec.BGP.Routers = nil
 		object := aggregateShardObject(desired, 0, spec)

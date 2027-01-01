@@ -115,18 +115,7 @@ func planAggregateShards(
 		},
 		Spec: spec,
 	}
-	// Each shard carries the group's name/UID pairs. Recovery takes their
-	// union if a partial write leaves different inventories on disk.
-	owners := sets.New[string]()
-	for _, fragment := range fragments {
-		owner := fragment.owner.name
-		if fragment.owner.uid != "" {
-			owner += "/" + string(fragment.owner.uid)
-		}
-		owners.Insert(owner)
-	}
-	desired.Annotations[aggregateOwnersKey] = strings.Join(sets.List(owners), ",")
-	return shardFRRConfiguration(desired, configs, existing)
+	return shardFRRConfiguration(desired, fragments, existing)
 }
 
 // Order updates so retained routing contributions always have a published

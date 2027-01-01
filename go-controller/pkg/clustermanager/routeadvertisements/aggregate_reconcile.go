@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	ratypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1"
@@ -209,16 +210,25 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 			continue
 		}
 		store.remember(key)
-		if inventory := cfg.Annotations[aggregateOwnersKey]; inventory != "" {
-			attributed.Insert(key)
-			for entry := range strings.SplitSeq(inventory, ",") {
-				name, uid, _ := strings.Cut(entry, "/")
-				owner := ownerID{name: name, uid: ktypes.UID(uid)}
-				if publishedOwners[owner] == nil {
-					publishedOwners[owner] = sets.New[aggregateKey]()
-				}
-				publishedOwners[owner].Insert(key)
+		// Old shards can repeat the group inventory. New shards list
+		// local owners. Union all readable entries, including those on
+		// obsolete shards that a partially successful write left behind.
+		inventory := cfg.Annotations[aggregateOwnersKey]
+		complete := inventory != ""
+		for entry := range strings.SplitSeq(inventory, ",") {
+			name, uid, hasUID := strings.Cut(entry, "/")
+			if len(validation.IsDNS1123Subdomain(name)) != 0 || (hasUID && (uid == "" || strings.ContainsAny(uid, "/ \t\r\n"))) {
+				complete = false
+				continue
 			}
+			owner := ownerID{name: name, uid: ktypes.UID(uid)}
+			if publishedOwners[owner] == nil {
+				publishedOwners[owner] = sets.New[aggregateKey]()
+			}
+			publishedOwners[owner].Insert(key)
+		}
+		if complete {
+			attributed.Insert(key)
 		} else {
 			unattributed.Insert(key)
 		}
@@ -368,7 +378,11 @@ func (c *Controller) publishAggregateSnapshot(
 	}
 	initialConflict := err
 	previous, mergeErr := planAggregateShards(key, admitted.fragments, existing)
-	if mergeErr != nil || !sameAggregateSpecs(previous, existing) {
+	if mergeErr != nil || !maps.EqualFunc(previous, existing, func(before, current *frrtypes.FRRConfiguration) bool {
+		// Identical routes can have different owners after a partial write.
+		return reflect.DeepEqual(before.Spec, current.Spec) &&
+			before.Annotations[aggregateOwnersKey] == current.Annotations[aggregateOwnersKey]
+	}) {
 		// After a restart or partial write the stored configs may not be
 		// attributable. Leave the live routes alone until a full candidate fits.
 		return admitted.fragments, map[string]error{"": fmt.Errorf("%w on node %s: %v", errConfig, key.node, initialConflict)}, false, nil

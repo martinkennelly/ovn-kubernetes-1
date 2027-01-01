@@ -263,3 +263,40 @@ func TestAggregateMetricsCountOnlyAdmittedOwnerPrefixes(t *testing.T) {
 	expectFRRMetrics(t, a.name, 0, 0, 0)
 	expectFRRMetrics(t, b.name, 1, 1, 0)
 }
+
+func TestAggregateIsolationHoldsWhenPublishedOwnersDiffer(t *testing.T) {
+	g := gomega.NewWithT(t)
+	key := aggregateKey{namespace: "frr", template: "peering", node: "worker"}
+	fragment := func(name, uid string, asn uint32) aggregateFragment {
+		return aggregateFragment{
+			owner: fragmentOwner{name: name, uid: ktypes.UID(uid)},
+			config: &frrtypes.FRRConfiguration{Spec: frrtypes.FRRConfigurationSpec{
+				BGP: frrtypes.BGPConfig{Routers: []frrtypes.Router{{ASN: asn, Prefixes: []string{"10.0.0.0/24"}}}},
+			}},
+		}
+	}
+	previous := fragment("ra", "previous", 64512)
+	published := fragment("ra", "replacement", 64512)
+	conflict := fragment("conflict", "conflict", 64513)
+	existing, err := planAggregateShards(key, []aggregateFragment{published}, nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(existing).To(gomega.HaveKey(0))
+	client := frrfake.NewSimpleClientset(existing[0])
+	client.PrependReactor("update", "frrconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		update := action.(clienttesting.UpdateActionImpl)
+		return len(update.GetUpdateOptions().DryRun) != 0, update.GetObject(), nil
+	})
+	c := &Controller{frrClient: client}
+
+	// A failed publication changed the persisted UID but left the routes
+	// identical. Do not use the previous admission as an isolation baseline.
+	_, failures, more, err := c.publishAggregateSnapshot(t.Context(), key,
+		aggregateSnapshot{fragments: []aggregateFragment{previous, conflict}},
+		aggregateSnapshot{fragments: []aggregateFragment{previous}})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(more).To(gomega.BeFalse())
+	g.Expect(failures).To(gomega.HaveKeyWithValue("", gomega.MatchError(gomega.ContainSubstring("incompatible BGP router settings"))))
+	after, err := c.readAggregateShards(t.Context(), key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(after).To(gomega.Equal(existing))
+}
