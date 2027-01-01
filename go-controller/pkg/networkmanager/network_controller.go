@@ -457,9 +457,8 @@ func (c *networkController) syncNetworks() error {
 	return nil
 }
 
-// syncRouteAdvertisements queues only networks whose NADs reference raName.
-// NAD annotation changes independently queue their networks through EnsureNetwork,
-// so this lookup only needs the current references to the advertisement.
+// syncRouteAdvertisements queues only networks whose NADs name raName in a
+// reference or intent. NAD annotation changes also queue their own networks.
 func (c *networkController) syncRouteAdvertisements(_ context.Context, raName string) error {
 	nads, err := c.getNADsForRouteAdvertisement(raName)
 	if err != nil {

@@ -2457,6 +2457,7 @@ func (c *Controller) getNADUpdates(ra string, intent *util.RouteAdvertisementsIn
 			return updates, fmt.Errorf("failed to read RouteAdvertisements references on NAD %s/%s: %w", nad.Namespace, nad.Name, err)
 		}
 		raSet := sets.New(ras...)
+		wasReferenced := raSet.Has(ra)
 		nadName := nad.Namespace + "/" + nad.Name
 		next := intent
 		if uid, ok := selected[nadName]; ok {
@@ -2481,8 +2482,8 @@ func (c *Controller) getNADUpdates(ra string, intent *util.RouteAdvertisementsIn
 		newIntent, hasIntent := intents[ra]
 
 		annotations := map[string]string{}
-		if len(ras) != raSet.Len() {
-			nadRAjson, err := json.Marshal(raSet.UnsortedList())
+		if len(ras) != raSet.Len() || wasReferenced != raSet.Has(ra) {
+			nadRAjson, err := json.Marshal(sets.List(raSet))
 			if err != nil {
 				return updates, err
 			}
@@ -2509,14 +2510,8 @@ func (c *Controller) getNADUpdates(ra string, intent *util.RouteAdvertisementsIn
 	return updates, nil
 }
 
-// involvedNADs returns the NADs whose annotations an RA's reconcile may
-// change: the ones it selects and the ones still referencing it, from the
-// current cache. A selected NAD missing from the cache is left out, so the
-// caller reports it. An RA can be deleted right after its last NAD patch; the
-// reconcile waited for that patch, so the index cannot miss a reference it left.
-// The index covers references only. It also finds every NAD with an intent for
-// this RA because only this controller writes the two annotations: adding an
-// intent also adds the reference, and withdrawing the RA removes both.
+// involvedNADs returns selected NADs and cached NADs that still reference
+// the RA or hold its intent. The caller reports missing selected NADs.
 func (c *Controller) involvedNADs(ra string, selected map[string]ktypes.UID) ([]*nadtypes.NetworkAttachmentDefinition, error) {
 	referencing, err := factory.GetNADsForRouteAdvertisement(c.nadIndexer, ra)
 	if err != nil {
@@ -3096,13 +3091,8 @@ func (c *Controller) reconcileNAD(_ context.Context, key string) error {
 	// RouteAdvertisements that does not longer exist, so make sure to reconcile
 	// annotated RouteAdvertisements so that the annotation is updated
 	// accordingly
-	if nad != nil && nad.Annotations[types.OvnRouteAdvertisementsKey] != "" {
-		var ras []string
-		err := json.Unmarshal([]byte(nad.Annotations[types.OvnRouteAdvertisementsKey]), &ras)
-		if err != nil {
-			return err
-		}
-		for _, ra := range ras {
+	if nad != nil {
+		for _, ra := range factory.NADRouteAdvertisementNames(nad) {
 			c.raController.Reconcile(ra)
 		}
 	}
