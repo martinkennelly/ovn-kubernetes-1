@@ -108,6 +108,7 @@ func appendShardFragment(
 	return buildAggregateShard(desired, number, inputs)
 }
 
+// buildAggregateShard returns a nil shard and nil error when a placement does not fit.
 func buildAggregateShard(desired *frrtypes.FRRConfiguration, number int, inputs []*frrtypes.FRRConfiguration) (*aggregateShard, error) {
 	spec, err := mergeFRRFragments(inputs)
 	if err != nil {
@@ -118,8 +119,11 @@ func buildAggregateShard(desired *frrtypes.FRRConfiguration, number int, inputs 
 	}
 	object := aggregateShardObject(desired, number, spec)
 	encoded, err := json.Marshal(object)
-	if err != nil || len(encoded) > aggregateShardBytes {
+	if err != nil {
 		return nil, err
+	}
+	if len(encoded) > aggregateShardBytes {
+		return nil, nil
 	}
 	return &aggregateShard{fragments: &frrtypes.FRRConfiguration{Spec: spec}, object: object}, nil
 }
