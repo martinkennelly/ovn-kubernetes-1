@@ -1426,6 +1426,9 @@ func (c *Controller) recordFRRConfigurationMetrics(ra string, generated []*frrty
 		}
 		generated = persisted
 	}
+	if c.aggregate != nil {
+		generated = slices.Concat(generated, c.aggregate.store.admittedConfigurations(ra))
+	}
 	metrics.RecordRouteAdvertisementFRRConfigurations(ra, len(generated))
 	v4, v6 := countAdvertisedPrefixes(generated)
 	metrics.RecordRouteAdvertisementAdvertisedPrefixes(ra, "ipv4", v4)

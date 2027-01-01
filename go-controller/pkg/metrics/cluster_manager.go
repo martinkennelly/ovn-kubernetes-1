@@ -158,8 +158,8 @@ var metricRAFRRConfigurations = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Namespace: types.MetricOvnkubeNamespace,
 	Subsystem: types.MetricOvnkubeSubsystemClusterManager,
 	Name:      "route_advertisement_frr_configurations",
-	Help: "Number of FRRConfigurations currently generated for a RouteAdvertisements resource. " +
-		"Grows with the number of nodes and selected source FRRConfigurations.",
+	Help: "Number of legacy FRRConfiguration objects and admitted aggregate fragments for a RouteAdvertisements resource. " +
+		"An aggregate fragment counts once for its owner regardless of shared shard placement.",
 }, []string{"name"})
 
 var metricRAFRRConfigurationProcessed = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -386,8 +386,8 @@ func RecordRouteAdvertisementReconcile(name, result string, duration time.Durati
 	metricRAReconcileDuration.WithLabelValues(name, result).Observe(duration.Seconds())
 }
 
-// RecordRouteAdvertisementFRRConfigurations records how many FRRConfigurations a
-// RouteAdvertisements currently generates.
+// RecordRouteAdvertisementFRRConfigurations counts legacy FRRConfiguration
+// objects and admitted aggregate fragments for a RouteAdvertisements.
 func RecordRouteAdvertisementFRRConfigurations(name string, count int) {
 	metricRAFRRConfigurations.WithLabelValues(name).Set(float64(count))
 }

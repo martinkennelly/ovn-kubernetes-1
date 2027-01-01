@@ -20,6 +20,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
@@ -217,4 +218,53 @@ func (tt *frrReconcileTest) useTypedPeeringTemplate() {
 	_, err = frrAPI.Update(ctx, template, metav1.UpdateOptions{})
 	tt.g.Expect(err).NotTo(gomega.HaveOccurred())
 	tt.waitForFRRCache()
+}
+
+func TestAggregateMetricsCountOnlyAdmittedOwnerPrefixes(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	enabled := config.Metrics.EnableScaleMetrics
+	config.Metrics.EnableScaleMetrics = true
+	t.Cleanup(func() {
+		config.Metrics.EnableScaleMetrics = enabled
+		metrics.DeleteRouteAdvertisementMetrics("other")
+	})
+	tt.allowFRRDryRunWrites()
+	c := tt.c
+	c.aggregate = c.newAggregateController()
+	c.aggregate.ready.Store(true)
+	ctx := t.Context()
+	key := aggregateKey{namespace: "frrNamespace", template: "frrConfig", node: "node"}
+	a, b := fragmentOwner{name: "ra", uid: "a"}, fragmentOwner{name: "other", uid: "b"}
+	fragment := func(prefix string) map[aggregateKey]*frrtypes.FRRConfiguration {
+		return map[aggregateKey]*frrtypes.FRRConfiguration{key: {
+			Spec: frrtypes.FRRConfigurationSpec{BGP: frrtypes.BGPConfig{
+				Routers: []frrtypes.Router{{ASN: 64512, Prefixes: []string{prefix}}},
+			}},
+		}}
+	}
+	c.aggregate.store.replace(a, fragment("10.0.0.0/24"))
+	c.aggregate.store.replace(b, fragment("10.0.1.0/24"))
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+	shards, err := c.readAggregateShards(ctx, key)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(shards).To(gomega.HaveLen(1))
+	g.Expect(shards[0].Spec.BGP.Routers[0].Prefixes).To(gomega.ConsistOf("10.0.0.0/24", "10.0.1.0/24"))
+
+	record := func(name string) {
+		t.Helper()
+		_, err := c.updateFRRConfigurations(ctx, name, &frrGenerationResult{})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+	}
+	record(a.name)
+	record(b.name)
+	expectFRRMetrics(t, a.name, 1, 1, 0)
+	expectFRRMetrics(t, b.name, 1, 1, 0)
+
+	c.aggregate.store.replace(a, nil)
+	g.Expect(c.reconcileAggregate(ctx, key.String())).To(gomega.Succeed())
+	record(a.name)
+	record(b.name)
+	expectFRRMetrics(t, a.name, 0, 0, 0)
+	expectFRRMetrics(t, b.name, 1, 1, 0)
 }
