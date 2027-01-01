@@ -78,15 +78,24 @@ func (c *Controller) readAggregateShards(ctx context.Context, key aggregateKey) 
 	return result, nil
 }
 
+func aggregateFragmentConfigs(fragments []aggregateFragment) []*frrtypes.FRRConfiguration {
+	configs := make([]*frrtypes.FRRConfiguration, 0, len(fragments))
+	for _, fragment := range fragments {
+		configs = append(configs, fragment.config)
+	}
+	return configs
+}
+
 func planAggregateShards(
 	key aggregateKey,
-	fragments []*frrtypes.FRRConfiguration,
+	fragments []aggregateFragment,
 	existing map[int]*frrtypes.FRRConfiguration,
 ) (map[int]*frrtypes.FRRConfiguration, error) {
 	if len(fragments) == 0 {
 		return nil, nil
 	}
-	spec, err := mergeFRRFragments(fragments)
+	configs := aggregateFragmentConfigs(fragments)
+	spec, err := mergeFRRFragments(configs)
 	if err != nil {
 		return nil, err
 	}
@@ -106,18 +115,18 @@ func planAggregateShards(
 		},
 		Spec: spec,
 	}
-	// Keep a group-wide inventory on each shard. A partial write can leave
-	// more than one inventory on disk; recovery uses their union.
+	// Each shard carries the group's name/UID pairs. Recovery takes their
+	// union if a partial write leaves different inventories on disk.
 	owners := sets.New[string]()
 	for _, fragment := range fragments {
-		if owner := fragment.Labels[types.OvnRouteAdvertisementsKey]; owner != "" {
-			owners.Insert(owner)
+		owner := fragment.owner.name
+		if fragment.owner.uid != "" {
+			owner += "/" + string(fragment.owner.uid)
 		}
+		owners.Insert(owner)
 	}
-	if len(owners) != 0 {
-		desired.Annotations[aggregateOwnersKey] = strings.Join(sets.List(owners), ",")
-	}
-	return shardFRRConfiguration(desired, fragments, existing)
+	desired.Annotations[aggregateOwnersKey] = strings.Join(sets.List(owners), ",")
+	return shardFRRConfiguration(desired, configs, existing)
 }
 
 // Order updates so retained routing contributions always have a published

@@ -20,6 +20,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
@@ -195,7 +196,11 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 	}
 
 	store := newAggregateStore()
-	publishedOwners := make(map[string]sets.Set[aggregateKey])
+	type ownerID struct {
+		name string
+		uid  ktypes.UID
+	}
+	publishedOwners := make(map[ownerID]sets.Set[aggregateKey])
 	attributed := sets.New[aggregateKey]()
 	unattributed := sets.New[aggregateKey]()
 	for _, cfg := range current {
@@ -206,29 +211,36 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		store.remember(key)
 		if inventory := cfg.Annotations[aggregateOwnersKey]; inventory != "" {
 			attributed.Insert(key)
-			for name := range strings.SplitSeq(inventory, ",") {
-				if publishedOwners[name] == nil {
-					publishedOwners[name] = sets.New[aggregateKey]()
+			for entry := range strings.SplitSeq(inventory, ",") {
+				name, uid, _ := strings.Cut(entry, "/")
+				owner := ownerID{name: name, uid: ktypes.UID(uid)}
+				if publishedOwners[owner] == nil {
+					publishedOwners[owner] = sets.New[aggregateKey]()
 				}
-				publishedOwners[name].Insert(key)
+				publishedOwners[owner].Insert(key)
 			}
 		} else {
 			unattributed.Insert(key)
 		}
 	}
 	legacyRAs := sets.New[string]()
-	pendingRAs := sets.New[string]()
+	pendingRAs := make(map[string]sets.Set[aggregateKey])
 	for _, ra := range ras {
 		result := c.generateFRRConfigurations(ctx, ra)
 		fragments, supported, err := c.aggregateFragments(ra, &result)
 		if !supported && err == nil {
 			legacyRAs.Insert(ra.Name)
-		} else if errors.Is(result.err, errPending) {
-			pendingRAs.Insert(ra.Name)
 		}
 		failure := errors.Join(result.failureError(), err)
 		if failure != nil || !supported {
-			keys := publishedOwners[ra.Name]
+			keys := publishedOwners[ownerID{name: ra.Name, uid: ra.UID}]
+			// Names alone are possible matches in older inventories.
+			if nameOnly := publishedOwners[ownerID{name: ra.Name}]; len(nameOnly) != 0 {
+				keys = keys.Union(nameOnly)
+			}
+			if supported && errors.Is(result.err, errPending) {
+				pendingRAs[ra.Name] = keys
+			}
 			// An RA still on its original, non-PodNetwork-only spec
 			// could never have contributed to an older shard.
 			if ra.Generation != 1 || podNetworkOnly(ra) {
@@ -256,8 +268,8 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		// A pending RA can have a per-owner object beside a shard even if
 		// generation stopped before discovering its publication mode.
 		// A complete inventory must place that object outside the aggregate.
-		return pendingRAs.Has(name) && attributed.Has(key) && !unattributed.Has(key) &&
-			!publishedOwners[name].Has(key)
+		publishedKeys, pending := pendingRAs[name]
+		return pending && attributed.Has(key) && !unattributed.Has(key) && !publishedKeys.Has(key)
 	}
 	legacy, err := c.migrateLegacyGroups(ctx, state, current, store, legacyCanCoexist, inputs)
 	if err != nil {
@@ -333,15 +345,8 @@ func (c *Controller) publishAggregateSnapshot(
 	if err != nil {
 		return nil, nil, false, err
 	}
-	render := func(fragments []aggregateFragment) (map[int]*frrtypes.FRRConfiguration, error) {
-		configs := make([]*frrtypes.FRRConfiguration, 0, len(fragments))
-		for _, fragment := range fragments {
-			configs = append(configs, fragment.config)
-		}
-		return planAggregateShards(key, configs, existing)
-	}
 	preflight := func(fragments []aggregateFragment) (map[int]*frrtypes.FRRConfiguration, error) {
-		shards, err := render(fragments)
+		shards, err := planAggregateShards(key, fragments, existing)
 		if err != nil {
 			return nil, err
 		}
@@ -362,7 +367,7 @@ func (c *Controller) publishAggregateSnapshot(
 		return nil, nil, false, err
 	}
 	initialConflict := err
-	previous, mergeErr := render(admitted.fragments)
+	previous, mergeErr := planAggregateShards(key, admitted.fragments, existing)
 	if mergeErr != nil || !sameAggregateSpecs(previous, existing) {
 		// After a restart or partial write the stored configs may not be
 		// attributable. Leave the live routes alone until a full candidate fits.

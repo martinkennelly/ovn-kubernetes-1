@@ -64,12 +64,7 @@ func TestShardedFRRAggregateKeepsOtherVRFsOnWithdrawal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		snapshot := store.snapshot(key)
-		parts := make([]*frrtypes.FRRConfiguration, 0, len(snapshot.fragments))
-		for _, fragment := range snapshot.fragments {
-			parts = append(parts, fragment.config)
-		}
-		shards, err := planAggregateShards(key, parts, existing)
+		shards, err := planAggregateShards(key, store.snapshot(key).fragments, existing)
 		if err != nil {
 			t.Fatal(err)
 		}
