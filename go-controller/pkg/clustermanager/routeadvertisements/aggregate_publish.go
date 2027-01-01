@@ -18,7 +18,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -32,7 +34,49 @@ const (
 	aggregateShardKey    = "k8s.ovn.org/route-advertisements-shard"
 	aggregateOwnersKey   = "k8s.ovn.org/route-advertisements-owners"
 	aggregateNodeKey     = "k8s.ovn.org/route-advertisements-node-name"
+
+	// A settings-only shard has a known empty inventory. Older shards
+	// without this annotation may have owners we cannot identify.
+	emptyAggregateOwnerInventory = "[]"
 )
+
+type aggregateOwnerID struct {
+	name string
+	uid  ktypes.UID
+}
+
+func (owner aggregateOwnerID) inventoryEntry() string {
+	if owner.uid == "" {
+		return owner.name
+	}
+	return owner.name + "/" + string(owner.uid)
+}
+
+// shardOwnerInventory returns all readable owners even when part of the
+// inventory is unknown. A missing shard has no owners.
+func shardOwnerInventory(shard *frrtypes.FRRConfiguration) (sets.Set[aggregateOwnerID], bool) {
+	if shard == nil {
+		return nil, true
+	}
+	inventory := shard.Annotations[aggregateOwnersKey]
+	switch inventory {
+	case "":
+		return nil, false
+	case emptyAggregateOwnerInventory:
+		return nil, len(shard.Spec.BGP.Routers) == 0
+	}
+	owners := sets.New[aggregateOwnerID]()
+	complete := true
+	for entry := range strings.SplitSeq(inventory, ",") {
+		name, uid, hasUID := strings.Cut(entry, "/")
+		if len(validation.IsDNS1123Subdomain(name)) != 0 || (hasUID && (uid == "" || strings.ContainsAny(uid, "/ \t\r\n"))) {
+			complete = false
+			continue
+		}
+		owners.Insert(aggregateOwnerID{name: name, uid: ktypes.UID(uid)})
+	}
+	return owners, complete
+}
 
 func (key aggregateKey) group() string {
 	sum := sha256.Sum256([]byte(key.namespace + "/" + key.template + "/" + key.node))
@@ -118,46 +162,115 @@ func planAggregateShards(
 	return shardFRRConfiguration(desired, fragments, existing)
 }
 
-// Order updates so retained routing contributions always have a published
-// copy while they move. Obsolete shards are deleted after all updates.
+// Order updates so retained routes and owner identities keep a published
+// copy during a move. Obsolete shards are deleted after all updates.
 func aggregateWriteOrder(existing, desired map[int]*frrtypes.FRRConfiguration) ([]int, error) {
-	remaining := make(map[shardRoute]int)
-	for _, cfg := range existing {
-		for route := range shardRoutes(cfg) {
-			remaining[route]++
+	remainingRoutes := make(map[shardRoute]int)
+	remainingOwners := make(map[aggregateOwnerID]int)
+	desiredOwners := make(map[string]aggregateOwnerID)
+	for _, cfg := range desired {
+		owners, _ := shardOwnerInventory(cfg)
+		for owner := range owners {
+			desiredOwners[owner.name] = owner
 		}
 	}
-	retained := sets.New[shardRoute]()
+	ownersForWrite := func(cfg *frrtypes.FRRConfiguration) (sets.Set[aggregateOwnerID], bool) {
+		inventory, complete := shardOwnerInventory(cfg)
+		for owner := range inventory {
+			if target, ok := desiredOwners[owner.name]; ok && owner != target && (owner.uid == "" || target.uid == "") {
+				// A name-only entry is evidence for a possible match.
+				// Two different known UIDs are separate owners.
+				inventory.Delete(owner)
+				inventory.Insert(target)
+			}
+		}
+		return inventory, complete
+	}
+
+	unknownInventories := 0
+	for _, cfg := range existing {
+		for route := range shardRoutes(cfg) {
+			remainingRoutes[route]++
+		}
+		owners, complete := ownersForWrite(cfg)
+		for owner := range owners {
+			remainingOwners[owner]++
+		}
+		if !complete {
+			unknownInventories++
+		}
+	}
+	retainedRoutes := sets.New[shardRoute]()
 	type change struct {
-		add, remove sets.Set[shardRoute]
+		addRoutes, removeRoutes sets.Set[shardRoute]
+		addOwners, removeOwners sets.Set[aggregateOwnerID]
+		inventoryDelta          int
 	}
 	changes := make(map[int]change, len(desired))
 	for number, cfg := range desired {
 		before, after := shardRoutes(existing[number]), shardRoutes(cfg)
-		retained.Insert(after.UnsortedList()...)
-		changes[number] = change{add: after.Difference(before), remove: before.Difference(after)}
+		for route := range after {
+			retainedRoutes.Insert(route)
+		}
+		beforeOwners, beforeComplete := ownersForWrite(existing[number])
+		afterOwners, afterComplete := ownersForWrite(cfg)
+		delta := 0
+		if !beforeComplete {
+			delta--
+		}
+		if !afterComplete {
+			delta++
+		}
+		changes[number] = change{
+			addRoutes: after.Difference(before), removeRoutes: before.Difference(after),
+			addOwners: afterOwners.Difference(beforeOwners), removeOwners: beforeOwners.Difference(afterOwners),
+			inventoryDelta: delta,
+		}
 	}
 	numbers := slices.Sorted(maps.Keys(desired))
 	var order []int
 	for len(numbers) > 0 {
 		index := slices.IndexFunc(numbers, func(number int) bool {
-			for route := range changes[number].remove {
-				if retained.Has(route) && remaining[route] == 1 {
+			update := changes[number]
+			for route := range update.removeRoutes {
+				if retainedRoutes.Has(route) && remainingRoutes[route] == 1 {
 					return false
+				}
+			}
+			for owner := range update.removeOwners {
+				if desiredOwners[owner.name] == owner && remainingOwners[owner] == 1 {
+					return false
+				}
+			}
+			if update.inventoryDelta < 0 && unknownInventories == 1 {
+				// Preserve the last evidence of uncertain ownership
+				// until every desired owner has a recorded copy.
+				for _, owner := range desiredOwners {
+					if remainingOwners[owner] == 0 && !update.addOwners.Has(owner) {
+						return false
+					}
 				}
 			}
 			return true
 		})
 		if index < 0 {
-			return nil, fmt.Errorf("%w: cannot move BGP routes between shards without withdrawing them first", errConfig)
+			return nil, fmt.Errorf("%w: cannot move BGP routes or owners between shards without withdrawing them first", errConfig)
 		}
 		number := numbers[index]
-		for route := range changes[number].remove {
-			remaining[route]--
+		update := changes[number]
+		for route := range update.removeRoutes {
+			remainingRoutes[route]--
 		}
-		for route := range changes[number].add {
-			remaining[route]++
+		for route := range update.addRoutes {
+			remainingRoutes[route]++
 		}
+		for owner := range update.removeOwners {
+			remainingOwners[owner]--
+		}
+		for owner := range update.addOwners {
+			remainingOwners[owner]++
+		}
+		unknownInventories += update.inventoryDelta
 		order = append(order, number)
 		numbers = slices.Delete(numbers, index, index+1)
 	}

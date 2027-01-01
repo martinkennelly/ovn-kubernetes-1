@@ -121,14 +121,10 @@ func buildAggregateShard(
 		owners = previous.owners
 	}
 	for _, fragment := range fragments {
-		owner := fragment.owner.name
-		if owner == "" {
-			continue
+		if fragment.owner.name != "" {
+			owner := aggregateOwnerID{name: fragment.owner.name, uid: fragment.owner.uid}
+			owners = append(owners, owner.inventoryEntry())
 		}
-		if fragment.owner.uid != "" {
-			owner += "/" + string(fragment.owner.uid)
-		}
-		owners = append(owners, owner)
 	}
 	spec, err := mergeFRRFragments(inputs)
 	if err != nil {
@@ -166,9 +162,11 @@ func shardFRRConfiguration(
 ) (map[int]*frrtypes.FRRConfiguration, error) {
 	slots := map[int]*aggregateShard{0: nil}
 	previousRoutes := make(map[int]sets.Set[shardRoute], len(published))
+	previousOwners := make(map[int]sets.Set[aggregateOwnerID], len(published))
 	for number, object := range published {
 		slots[number] = nil
 		previousRoutes[number] = shardRoutes(object)
+		previousOwners[number], _ = shardOwnerInventory(object)
 	}
 	numbers := slices.Sorted(maps.Keys(slots))
 	try := func(number int, fragment aggregateFragment) (bool, error) {
@@ -183,9 +181,17 @@ func shardFRRConfiguration(
 	preferred := make(map[int][]aggregateFragment, len(published))
 	for _, fragment := range fragments {
 		routes := shardRoutes(fragment.config)
+		owner := aggregateOwnerID{name: fragment.owner.name, uid: fragment.owner.uid}
+		// Overlapping routes can fit in multiple old shards. Prefer
+		// the shard that already contains this owner's fragment.
 		position := slices.IndexFunc(numbers, func(number int) bool {
-			return previousRoutes[number].IsSuperset(routes)
+			return previousOwners[number].Has(owner) && previousRoutes[number].IsSuperset(routes)
 		})
+		if position < 0 {
+			position = slices.IndexFunc(numbers, func(number int) bool {
+				return previousRoutes[number].IsSuperset(routes)
+			})
+		}
 		if position < 0 {
 			pending = append(pending, fragment)
 			continue
@@ -264,11 +270,11 @@ func shardFRRConfiguration(
 		}
 	}
 	if result[0] == nil && (desired.Spec.Raw.Config != "" || len(desired.Spec.BGP.BFDProfiles) != 0) {
-		// This object carries settings shared by the group. It has no
-		// local fragments, so leave it unattributed on restart.
+		// Shard zero carries shared settings and no local fragments.
 		spec := desired.Spec
 		spec.BGP.Routers = nil
 		object := aggregateShardObject(desired, 0, spec)
+		object.Annotations[aggregateOwnersKey] = emptyAggregateOwnerInventory
 		encoded, err := json.Marshal(object)
 		if err != nil {
 			return nil, err

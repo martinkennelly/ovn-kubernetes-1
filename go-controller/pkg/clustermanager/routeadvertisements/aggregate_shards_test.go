@@ -6,6 +6,8 @@ package routeadvertisements
 import (
 	"fmt"
 	"maps"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -102,6 +104,14 @@ func TestAggregateShardInventoryFitsKubernetesAnnotationLimit(t *testing.T) {
 	}
 	if !owners.Equal(sets.New(entries...)) {
 		t.Fatalf("the shards contain %d owner entries, want all %d original name/UID pairs", owners.Len(), ownerCount)
+	}
+
+	// Both shards contain overlapping routes. Even with a different
+	// fragment order, their recorded owners should retain each placement.
+	slices.Reverse(fragments)
+	replanned, err := planAggregateShards(key, fragments, shards)
+	if err != nil || !reflect.DeepEqual(replanned, shards) {
+		t.Fatalf("unchanged fragments with overlapping routes must keep their owner placements: %v", err)
 	}
 }
 
