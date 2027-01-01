@@ -19,9 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/validation"
 
 	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	ratypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1"
@@ -196,11 +194,7 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 	}
 
 	store := newAggregateStore()
-	type ownerID struct {
-		name string
-		uid  ktypes.UID
-	}
-	publishedOwners := make(map[ownerID]sets.Set[aggregateKey])
+	publishedOwners := make(map[aggregateOwnerID]sets.Set[aggregateKey])
 	attributed := sets.New[aggregateKey]()
 	unattributed := sets.New[aggregateKey]()
 	for _, cfg := range current {
@@ -212,15 +206,8 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		// Old shards can repeat the group inventory. New shards list
 		// local owners. Union all readable entries, including those on
 		// obsolete shards that a partially successful write left behind.
-		inventory := cfg.Annotations[aggregateOwnersKey]
-		complete := inventory != ""
-		for entry := range strings.SplitSeq(inventory, ",") {
-			name, uid, hasUID := strings.Cut(entry, "/")
-			if len(validation.IsDNS1123Subdomain(name)) != 0 || (hasUID && (uid == "" || strings.ContainsAny(uid, "/ \t\r\n"))) {
-				complete = false
-				continue
-			}
-			owner := ownerID{name: name, uid: ktypes.UID(uid)}
+		owners, complete := shardOwnerInventory(cfg)
+		for owner := range owners {
 			if publishedOwners[owner] == nil {
 				publishedOwners[owner] = sets.New[aggregateKey]()
 			}
@@ -242,9 +229,9 @@ func (c *Controller) bootstrapAggregatePublisher(ctx context.Context) error {
 		}
 		failure := errors.Join(result.failureError(), err)
 		if failure != nil || !supported {
-			keys := publishedOwners[ownerID{name: ra.Name, uid: ra.UID}]
+			keys := publishedOwners[aggregateOwnerID{name: ra.Name, uid: ra.UID}]
 			// Names alone are possible matches in older inventories.
-			if nameOnly := publishedOwners[ownerID{name: ra.Name}]; len(nameOnly) != 0 {
+			if nameOnly := publishedOwners[aggregateOwnerID{name: ra.Name}]; len(nameOnly) != 0 {
 				keys = keys.Union(nameOnly)
 			}
 			if supported && errors.Is(result.err, errPending) {
