@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	nadtypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -23,6 +24,7 @@ import (
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
 	frrclientset "github.com/metallb/frr-k8s/pkg/client/clientset/versioned"
 	frrlisters "github.com/metallb/frr-k8s/pkg/client/listers/api/v1beta1"
+	"golang.org/x/sync/errgroup"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -65,6 +68,8 @@ const (
 	conditionTypeAccepted = "Accepted"
 	conditionTypeDegraded = "Degraded"
 	cacheRecheckInterval  = 2 * time.Second
+	// Maximum concurrent FRRConfiguration writes within one RA reconciliation.
+	frrConfigurationWriteWorkers = 4
 	// rawConfigPriority is set to an arbitrary value that still allows users to
 	// override if needed.
 	rawConfigPriority = 10
@@ -99,16 +104,19 @@ type Controller struct {
 
 	eipLister         egressiplisters.EgressIPLister
 	frrLister         frrlisters.FRRConfigurationLister
+	frrIndexer        cache.Indexer
 	nadLister         nadlisters.NetworkAttachmentDefinitionLister
+	nadIndexer        cache.Indexer
 	nodeLister        corelisters.NodeLister
 	raLister          ralisters.RouteAdvertisementsLister
 	namespaceLister   corelisters.NamespaceLister
 	uplinkStateLister uplinklisters.UplinkStateLister
 	vtepLister        vteplisters.VTEPLister
 
-	frrClient frrclientset.Interface
-	nadClient nadclientset.Interface
-	raClient  raclientset.Interface
+	kubeClient kubernetes.Interface
+	frrClient  frrclientset.Interface
+	nadClient  nadclientset.Interface
+	raClient   raclientset.Interface
 
 	eipController         controllerutil.Controller
 	frrController         controllerutil.Controller
@@ -129,7 +137,9 @@ type Controller struct {
 	raNetworksLock sync.RWMutex
 	raNetworks     map[string]sets.Set[string]
 
-	pendingFRR, pendingNAD *pendingWrites
+	pendingFRR, pendingNAD, pendingRA *pendingWrites
+	aggregate                         *aggregateController
+	aggregateInputs                   atomic.Uint64
 }
 
 // networkRefReconcilerFunc adapts a function to the
@@ -178,10 +188,13 @@ func NewController(
 	c := &Controller{
 		wf:              wf,
 		frrLister:       wf.FRRConfigurationsInformer().Lister(),
+		frrIndexer:      wf.FRRConfigurationsInformer().Informer().GetIndexer(),
 		nadLister:       wf.NADInformer().Lister(),
+		nadIndexer:      wf.NADInformer().Informer().GetIndexer(),
 		nodeLister:      wf.NodeCoreInformer().Lister(),
 		raLister:        wf.RouteAdvertisementsInformer().Lister(),
 		namespaceLister: wf.NamespaceInformer().Lister(),
+		kubeClient:      ovnClient.KubeClient,
 		frrClient:       ovnClient.FRRClient,
 		nadClient:       ovnClient.NetworkAttchDefClient,
 		raClient:        ovnClient.RouteAdvertisementsClient,
@@ -190,6 +203,8 @@ func NewController(
 	}
 	c.pendingFRR = newPendingWrites(wf.FRRConfigurationsInformer().Informer().GetStore())
 	c.pendingNAD = newPendingWrites(wf.NADInformer().Informer().GetStore())
+	c.pendingRA = newPendingWrites(wf.RouteAdvertisementsInformer().Informer().GetStore())
+	c.aggregate = c.newAggregateController()
 	if util.IsUplinkEnabled() {
 		c.uplinkStateLister = wf.UplinkStateInformer().Lister()
 	}
@@ -232,7 +247,7 @@ func NewController(
 		Threadiness:    1,
 		Informer:       wf.NodeCoreInformer().Informer(),
 		Lister:         wf.NodeCoreInformer().Lister().List,
-		ObjNeedsUpdate: nodeNeedsUpdate,
+		ObjNeedsUpdate: c.nodeNeedsUpdate,
 	}
 	c.nodeController = controllerutil.NewController("clustermanager routeadvertisements node controller", nodeConfig)
 
@@ -288,6 +303,7 @@ func (c *Controller) Start() error {
 	// these changes, like a network going active again during the deletion
 	// grace period, update no object we watch
 	c.networkRefReconcilerID = c.nm.RegisterNetworkRefReconciler(networkRefReconcilerFunc(func(_, networkName string) {
+		c.aggregateInputs.Add(1)
 		ras := c.getRAsForNetwork(networkName)
 		if len(ras) == 0 {
 			klog.V(5).Infof("No RouteAdvertisements select network %s, ignoring its activity change", networkName)
@@ -309,6 +325,13 @@ func (c *Controller) Start() error {
 	if config.OVNKubernetesFeature.EnableEgressIP {
 		controllers = append(controllers, c.eipController, c.nsController)
 	}
+	if c.aggregate != nil {
+		controllers = append(controllers, c.aggregate.queue)
+		return controllerutil.StartWithInitialSync(func() error {
+			c.aggregate.queue.Reconcile(aggregateBootstrap)
+			return nil
+		}, controllers...)
+	}
 	return controllerutil.Start(controllers...)
 }
 
@@ -326,11 +349,15 @@ func (c *Controller) Stop() {
 	if config.OVNKubernetesFeature.EnableEgressIP {
 		controllers = append(controllers, c.eipController, c.nsController)
 	}
+	if c.aggregate != nil {
+		controllers = append(controllers, c.aggregate.queue)
+	}
 	controllerutil.Stop(controllers...)
 	klog.Infof("Cluster manager routeadvertisements stopped")
 }
 
 func (c *Controller) ReconcileNetwork(_ string, old, new util.NetInfo) {
+	c.aggregateInputs.Add(1)
 	// This controller already listens on NAD events but there is two additional
 	// scenarios we need to cover for:
 	// - for newly created networks, we need to wait until network manager is
@@ -365,6 +392,16 @@ type reportedReconcileError struct {
 
 func (e *reportedReconcileError) Unwrap() error { return e.error }
 
+// getCachedRA returns the cached RA and whether the cache may still lack our
+// last status write to it. Check for the write before reading the RA: the
+// cache can catch up at any time, and an RA read before it did would pass for
+// current. At worst, the RA is newer than reported.
+func (c *Controller) getCachedRA(name string) (ra *ratypes.RouteAdvertisements, statusPending bool, err error) {
+	statusPending = c.pendingRA.waiting(name)
+	ra, err = c.raLister.Get(name)
+	return ra, statusPending, err
+}
+
 func (c *Controller) handleReconcileError(ctx context.Context, key string, errorstatus error) error {
 	// Preserve the published acceptance/degradation decision instead of
 	// replacing it with a global failure when retries are exhausted.
@@ -372,7 +409,7 @@ func (c *Controller) handleReconcileError(ctx context.Context, key string, error
 	if errors.As(errorstatus, &reported) {
 		return nil
 	}
-	ra, err := c.raLister.Get(key)
+	ra, statusPending, err := c.getCachedRA(key)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -384,7 +421,7 @@ func (c *Controller) handleReconcileError(ctx context.Context, key string, error
 		)
 	}
 
-	return c.updateRAStatus(ctx, ra, false, frrGenerationResult{err: errorstatus})
+	return c.updateRAStatus(ctx, ra, statusPending, frrGenerationResult{err: errorstatus})
 }
 
 // Reconcile RouteAdvertisements. For each selected FRRConfiguration and node,
@@ -415,6 +452,9 @@ func (c *Controller) handleReconcileError(ctx context.Context, key string, error
 // The controller processes selected events of RouteAdvertisements,
 // FRRConfigurations, Nodes, EgressIPs, NADs and namespaces.
 func (c *Controller) reconcile(ctx context.Context, name string) error {
+	if c.aggregate != nil && c.aggregate.deferUntilReady(name) {
+		return nil
+	}
 	// The cache must show this RA's own last writes before we compare it
 	// with the desired state again. Their events requeue the RA.
 	if c.pendingFRR.waiting(name) || c.pendingNAD.waiting(name) {
@@ -437,7 +477,7 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 		klog.V(4).Infof("Finished syncing routeadvertisements %q, took %v", name, time.Since(startTime))
 	}()
 
-	ra, err := c.raLister.Get(name)
+	ra, statusPending, err := c.getCachedRA(name)
 	if err != nil && !apierrors.IsNotFound(err) {
 		result = reconcileResultError
 		return fmt.Errorf("failed to get RouteAdvertisements %q: %w", name, err)
@@ -449,7 +489,15 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 	}
 
 	generated := c.generateFRRConfigurations(ctx, ra)
-	hadUpdates, err := c.reconcileRouteAdvertisements(ctx, name, ra, &generated)
+	_, err = c.reconcileRouteAdvertisements(ctx, name, ra, &generated)
+	if errors.Is(err, errAggregateHeld) {
+		generated.err = errors.Join(generated.err, err)
+		err = nil
+	}
+	if errors.Is(err, errAggregateInProgress) {
+		result = reconcileResultPending
+		return nil
+	}
 	if err != nil {
 		result = reconcileResultError
 		return fmt.Errorf("failed to reconcile RouteAdvertisements %q: %w", name, err)
@@ -463,7 +511,7 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 	default:
 		result = reconcileResultError
 	}
-	if err := c.updateRAStatus(ctx, ra, hadUpdates, generated); err != nil {
+	if err := c.updateRAStatus(ctx, ra, statusPending, generated); err != nil {
 		result = reconcileResultError
 		return err
 	}
@@ -503,7 +551,10 @@ func (c *Controller) reconcileRouteAdvertisements(ctx context.Context, name stri
 	if len(result.nads) > 0 {
 		updates, nadErr = c.getNADUpdates(name, intent, result.nads)
 	}
-	hadFRRUpdates, frrErr := c.updateFRRConfigurations(ctx, name, result)
+	hadFRRUpdates, frrErr := c.submitAggregate(ctx, name, ra, result)
+	if errors.Is(frrErr, errAggregateHeld) {
+		return hadFRRUpdates, frrErr
+	}
 	if frrErr != nil {
 		local, ok := frrErr.(*nodeGenerationError)
 		if !ok || len(result.nads) == 0 || result.vtepErr != nil || nadErr != nil {
@@ -532,6 +583,9 @@ func (c *Controller) reconcileRouteAdvertisements(ctx context.Context, name stri
 // other routes could not be generated.
 type frrGenerationResult struct {
 	frrConfigs []*frrtypes.FRRConfiguration
+	// Overlay readiness needs the node's single-owner FRR index. One such
+	// network keeps every export from the same RA on the legacy publisher.
+	requiresOwnerLabel bool
 	// Selected NADs keep their RA references during partial failures. An empty
 	// set withdraws this RA's references after its FRR cleanup succeeds.
 	nads []*nadtypes.NetworkAttachmentDefinition
@@ -707,8 +761,13 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		networkName := util.GetAnnotatedNetworkName(nad)
 		network := c.nm.GetNetwork(networkName)
 		if network == nil {
-			// network not yet known by network manager, skip
+			// Until we know the transport, keep any other exports for this
+			// RA attributable through the node's single-owner index.
+			result.requiresOwnerLabel = true
 			continue
+		}
+		if network.Transport() != types.NetworkTransportNoOverlay && network.Transport() != types.NetworkTransportEVPN {
+			result.requiresOwnerLabel = true
 		}
 		if networkSet.Has(networkName) {
 			continue
@@ -858,15 +917,15 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 	if err != nil {
 		return frrGenerationResult{err: err}
 	}
-	if len(frrConfigs) == 0 {
-		return frrGenerationResult{err: fmt.Errorf("%w: no FRRConfigurations selected", errPending)}
-	}
 	// Drop generated configurations before sorting. With an empty or broad
 	// selector they can vastly outnumber the user-provided sources, and only
 	// the sources need to be ordered below.
 	frrConfigs = slices.DeleteFunc(frrConfigs, func(frrConfig *frrtypes.FRRConfiguration) bool {
 		return strings.HasPrefix(frrConfig.Name, generateName)
 	})
+	if len(frrConfigs) == 0 {
+		return frrGenerationResult{err: fmt.Errorf("%w: no FRRConfigurations selected", errPending)}
+	}
 	// ordered, so that processing and error messages are deterministic across
 	// reconciles regardless of lister iteration order
 	slices.SortFunc(frrConfigs, func(a, b *frrtypes.FRRConfiguration) int {
@@ -885,9 +944,13 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		}
 		var template *frrTemplate
 		var usable bool
+		managedTemplate := isManagedBGPTemplate(frrConfig)
 		for _, node := range nodes {
 			networks := nodeToNetworks[node.Name]
-			if len(networks) == 0 || !nodeSelector.Matches(labels.Set(node.Labels)) {
+			if len(networks) == 0 {
+				continue
+			}
+			if !managedTemplate && !nodeSelector.Matches(labels.Set(node.Labels)) {
 				continue
 			}
 			if template == nil {
@@ -1354,6 +1417,9 @@ func (c *Controller) recordFRRConfigurationMetrics(ra string, generated []*frrty
 		}
 		generated = persisted
 	}
+	if c.aggregate != nil {
+		generated = slices.Concat(generated, c.aggregate.store.admittedConfigurations(ra))
+	}
 	metrics.RecordRouteAdvertisementFRRConfigurations(ra, len(generated))
 	v4, v6 := countAdvertisedPrefixes(generated)
 	metrics.RecordRouteAdvertisementAdvertisedPrefixes(ra, "ipv4", v4)
@@ -1703,6 +1769,12 @@ func (c *Controller) generateFRRConfiguration(
 				}
 			}
 
+			// Match the CRD default so the API server does not turn an unchanged
+			// neighbor into a spec difference on every reconciliation.
+			if neighbor.ToReceive.Allowed.Mode == "" {
+				neighbor.ToReceive.Allowed.Mode = frrtypes.AllowRestricted
+			}
+
 			vrfNeighbors[matchedVRF] = append(vrfNeighbors[matchedVRF], peer)
 			targetRouter.Neighbors = append(targetRouter.Neighbors, neighbor)
 		}
@@ -2033,14 +2105,20 @@ func vtepCIDRPrefixSelectors(cidrs []string) []frrtypes.PrefixSelector {
 // A reconcile only runs once the informer has delivered this RA's own writes,
 // so the cache is current with respect to them.
 func (c *Controller) listExistingFRRConfigurations(ra string) ([]*frrtypes.FRRConfiguration, error) {
-	configs, err := c.frrLister.List(labels.Set{types.OvnRouteAdvertisementsKey: ra}.AsSelector())
+	// The cache holds every RA's configurations; the index avoids scanning them.
+	objs, err := c.frrIndexer.ByIndex(types.OvnRouteAdvertisementsKey, ra)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list FRRConfigurations for RouteAdvertisements %q: %w", ra, err)
 	}
-	// The label alone does not make an object one we generated.
-	return slices.DeleteFunc(configs, func(cfg *frrtypes.FRRConfiguration) bool {
-		return cfg.Annotations[types.OvnRouteAdvertisementsKey] == ""
-	}), nil
+	configs := make([]*frrtypes.FRRConfiguration, 0, len(objs))
+	for _, obj := range objs {
+		cfg := obj.(*frrtypes.FRRConfiguration)
+		// The label alone does not make an object one we generated.
+		if cfg.Annotations[types.OvnRouteAdvertisementsKey] != "" {
+			configs = append(configs, cfg)
+		}
+	}
+	return configs, nil
 }
 
 // deleteIncompleteVTEPConfigurations removes rejected generated configurations
@@ -2193,8 +2271,13 @@ func (c *Controller) updateFRRConfigurations(ctx context.Context, ra string, res
 	if len(withdrawalErrors) > 0 && (len(result.egressIPOwners) > 0 || unknownNode) {
 		return hadUpdates, errors.Join(withdrawalErrors...)
 	}
-	// go through the FRRConfigurations that should exist for this
-	// RouteAdvertisements
+	type writeOperation struct {
+		config *frrtypes.FRRConfiguration
+		create bool
+		err    error
+	}
+	var writes []writeOperation
+	// Match objects serially so each parallel write owns its configuration.
 	for _, newFRRConfig := range result.frrConfigs {
 		key := keyFor(newFRRConfig)
 		node := key.Name[strings.LastIndexByte(key.Name, '/')+1:]
@@ -2207,21 +2290,7 @@ func (c *Controller) updateFRRConfigurations(ctx context.Context, ra string, res
 		oldFRRConfigs := existing[key]
 
 		if len(oldFRRConfigs) == 0 {
-			// does not exist, create
-			created, err := c.frrClient.ApiV1beta1().FRRConfigurations(newFRRConfig.Namespace).Create(
-				ctx,
-				newFRRConfig,
-				metav1.CreateOptions{
-					FieldManager: fieldManager,
-				},
-			)
-			if err != nil {
-				result.nodeErrors = append(result.nodeErrors, fmt.Errorf("failed to create FRRConfiguration for %s: %w", key, err))
-				continue
-			}
-			c.pendingFRR.written(ra, created)
-			metrics.RecordRouteAdvertisementFRRConfigurationProcess(ra, frrConfigOpCreate)
-			hadUpdates = true
+			writes = append(writes, writeOperation{config: newFRRConfig, create: true})
 			continue
 		}
 
@@ -2242,22 +2311,47 @@ func (c *Controller) updateFRRConfigurations(ctx context.Context, ra string, res
 		// otherwise update
 		newFRRConfig.Name = oldFRRConfig.Name
 		newFRRConfig.ResourceVersion = oldFRRConfig.ResourceVersion
-		updated, err := c.frrClient.ApiV1beta1().FRRConfigurations(newFRRConfig.Namespace).Update(
-			ctx,
-			newFRRConfig,
-			metav1.UpdateOptions{
-				FieldManager: fieldManager,
-			},
-		)
-		if err != nil {
-			err = fmt.Errorf("failed to update FRRConfiguration for %s: %w", key, err)
-			result.nodeErrors = append(result.nodeErrors, err)
-			result.failedFRRUpdate = true
-			delete(existing, key) // Keep duplicates until an update succeeds.
+		writes = append(writes, writeOperation{config: newFRRConfig})
+	}
+
+	// Overlap admission webhook latency, while allowing independent writes to
+	// finish after another fails. Collect results serially before deleting duplicates.
+	var g errgroup.Group
+	g.SetLimit(frrConfigurationWriteWorkers)
+	for i := range writes {
+		op := &writes[i]
+		g.Go(func() error {
+			client := c.frrClient.ApiV1beta1().FRRConfigurations(op.config.Namespace)
+			var written *frrtypes.FRRConfiguration
+			if op.create {
+				written, op.err = client.Create(ctx, op.config, metav1.CreateOptions{FieldManager: fieldManager})
+			} else {
+				written, op.err = client.Update(ctx, op.config, metav1.UpdateOptions{FieldManager: fieldManager})
+			}
+			if op.err == nil {
+				c.pendingFRR.written(ra, written)
+			}
+			return nil
+		})
+	}
+	_ = g.Wait() // Write errors are collected per operation below.
+
+	for _, op := range writes {
+		key := keyFor(op.config)
+		operation := frrConfigOpUpdate
+		if op.create {
+			operation = frrConfigOpCreate
+		}
+		if op.err != nil {
+			result.nodeErrors = append(result.nodeErrors, fmt.Errorf("failed to %s FRRConfiguration %s/%s for %s: %w",
+				operation, op.config.Namespace, op.config.Name, key, op.err))
+			if !op.create {
+				result.failedFRRUpdate = true
+				delete(existing, key) // Keep duplicates until an update succeeds.
+			}
 			continue
 		}
-		c.pendingFRR.written(ra, updated)
-		metrics.RecordRouteAdvertisementFRRConfigurationProcess(ra, frrConfigOpUpdate)
+		metrics.RecordRouteAdvertisementFRRConfigurationProcess(ra, operation)
 		hadUpdates = true
 	}
 
@@ -2346,19 +2440,18 @@ func (c *Controller) getNADUpdates(ra string, intent *util.RouteAdvertisementsIn
 		selected[nad.Namespace+"/"+nad.Name] = nad.UID
 	}
 
-	// An RA can be deleted right after its last NAD patch. The reconcile
-	// waited for that patch, so the cache cannot leave its intent behind.
-	nads, err := c.nadLister.List(labels.Everything())
+	involved, err := c.involvedNADs(ra, selected)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list NADs for RouteAdvertisements %q: %w", ra, err)
+		return nil, err
 	}
 
-	for _, nad := range nads {
+	for _, nad := range involved {
 		ras, intents, err := parseNADAdvertisements(nad.Annotations)
 		if err != nil {
 			return updates, fmt.Errorf("failed to read RouteAdvertisements references on NAD %s/%s: %w", nad.Namespace, nad.Name, err)
 		}
 		raSet := sets.New(ras...)
+		wasReferenced := raSet.Has(ra)
 		nadName := nad.Namespace + "/" + nad.Name
 		next := intent
 		if uid, ok := selected[nadName]; ok {
@@ -2383,8 +2476,8 @@ func (c *Controller) getNADUpdates(ra string, intent *util.RouteAdvertisementsIn
 		newIntent, hasIntent := intents[ra]
 
 		annotations := map[string]string{}
-		if len(ras) != raSet.Len() {
-			nadRAjson, err := json.Marshal(raSet.UnsortedList())
+		if len(ras) != raSet.Len() || wasReferenced != raSet.Has(ra) {
+			nadRAjson, err := json.Marshal(sets.List(raSet))
 			if err != nil {
 				return updates, err
 			}
@@ -2409,6 +2502,39 @@ func (c *Controller) getNADUpdates(ra string, intent *util.RouteAdvertisementsIn
 		return updates, fmt.Errorf("selected NADs disappeared or were replaced before annotation: %v", slices.Sorted(maps.Keys(selected)))
 	}
 	return updates, nil
+}
+
+// involvedNADs returns selected NADs and cached NADs that still reference
+// the RA or hold its intent. The caller reports missing selected NADs.
+func (c *Controller) involvedNADs(ra string, selected map[string]ktypes.UID) ([]*nadtypes.NetworkAttachmentDefinition, error) {
+	referencing, err := factory.GetNADsForRouteAdvertisement(c.nadIndexer, ra)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list NADs for RouteAdvertisements %q: %w", ra, err)
+	}
+	involved := map[string]*nadtypes.NetworkAttachmentDefinition{}
+	for _, nad := range referencing {
+		involved[nad.Namespace+"/"+nad.Name] = nad
+	}
+	for key := range selected {
+		namespace, name, err := cache.SplitMetaNamespaceKey(key)
+		if err != nil {
+			return nil, err
+		}
+		nad, err := c.nadLister.NetworkAttachmentDefinitions(namespace).Get(name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to get NAD %s for RouteAdvertisements %q: %w", key, ra, err)
+		}
+		involved[key] = nad
+	}
+	keys := slices.Sorted(maps.Keys(involved))
+	nads := make([]*nadtypes.NetworkAttachmentDefinition, 0, len(keys))
+	for _, key := range keys {
+		nads = append(nads, involved[key])
+	}
+	return nads, nil
 }
 
 func (c *Controller) applyNADUpdates(ctx context.Context, ra string, updates []nadUpdate) (bool, error) {
@@ -2452,7 +2578,8 @@ func parseNADAdvertisements(annotations map[string]string) ([]string, map[string
 }
 
 // updateRAStatus reports input acceptance separately from programming failures.
-func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvertisements, hadUpdates bool, result frrGenerationResult) error {
+// statusPending tells that ra may predate our last status write to it.
+func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvertisements, statusPending bool, result frrGenerationResult) error {
 	if ra == nil {
 		return nil
 	}
@@ -2515,7 +2642,12 @@ func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvert
 		Message:            degradedMessage,
 		ObservedGeneration: ra.Generation,
 	})
-	updateStatus := changed || degradedChanged || hadUpdates
+	// An apply carries the merged conditions, which keep their transition
+	// times, so it is a no-op unless a condition or the summary changed. If ra
+	// may predate our last status write that comparison proves nothing, so
+	// apply anyway. Holding the RA instead would end a failed reconcile without
+	// its error and reset the retry backoff.
+	updateStatus := changed || degradedChanged || ra.Status.Status != status || statusPending
 	if !updateStatus {
 		// Record the metric from the existing API-confirmed condition so it is
 		// populated after controller restarts, where the informer fires synthetic
@@ -2529,26 +2661,26 @@ func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvert
 		// errConfig/errPending are not retried, so make them visible in the
 		// logs and not just in the status; log only when the condition changes
 		// to avoid repeating the same warning on every reconcile of a steady
-		// error state, which can otherwise still update the status through
-		// hadUpdates
+		// error state, which can otherwise still update a stale summary
 		klog.Warningf("Reconciling RouteAdvertisements %q failed: %v", ra.Name, err)
 	}
 
-	_, err = c.raClient.K8sV1().RouteAdvertisements().ApplyStatus(
-		ctx,
-		raapply.RouteAdvertisements(ra.Name).WithStatus(
-			raapply.RouteAdvertisementsStatus().WithStatus(status).WithConditions(
-				util.ConditionToApply(condition),
-				util.ConditionToApply(degraded),
-			),
+	update := raapply.RouteAdvertisements(ra.Name).WithStatus(
+		raapply.RouteAdvertisementsStatus().WithStatus(status).WithConditions(
+			util.ConditionToApply(condition),
+			util.ConditionToApply(degraded),
 		),
-		metav1.ApplyOptions{
-			FieldManager: fieldManager,
-		},
+	)
+	if c.aggregate != nil && ra.ResourceVersion != "" {
+		update.WithResourceVersion(ra.ResourceVersion)
+	}
+	applied, err := c.raClient.K8sV1().RouteAdvertisements().ApplyStatus(
+		ctx, update, metav1.ApplyOptions{FieldManager: fieldManager},
 	)
 	if err != nil {
 		return fmt.Errorf("failed to apply status for RouteAdvertisements %q: %w", ra.Name, err)
 	}
+	c.pendingRA.written(ra.Name, applied)
 	metrics.RecordRouteAdvertisementCondition(ra.Name, conditionTypeAccepted, cstatus)
 	metrics.RecordRouteAdvertisementCondition(ra.Name, conditionTypeDegraded, degradedStatus)
 
@@ -2686,6 +2818,9 @@ func isOwnUpdate(managedFields []metav1.ManagedFieldsEntry) bool {
 }
 
 func (c *Controller) raNeedsUpdate(oldObj, newObj *ratypes.RouteAdvertisements) bool {
+	// Forget our status write once the cache has it. It wakes nothing: no
+	// reconcile is held for it.
+	c.pendingRA.observed(newObj)
 	if raSelectionChanged(oldObj, newObj) {
 		if util.IsEVPNEnabled() {
 			c.raController.ReconcileAll()
@@ -2710,11 +2845,39 @@ func (c *Controller) onRADelete(_ *ratypes.RouteAdvertisements) {
 	}
 }
 
+// isManagedBGPTemplate identifies the shared managed full-mesh
+// FRRConfiguration. Its node selector intentionally matches no nodes so
+// FRR-K8s does not apply the full mesh (including the local node as a
+// neighbor) directly. The route advertisements controller still uses it as a
+// template for every node selected by the managed RouteAdvertisement.
+func isManagedBGPTemplate(cfg *frrtypes.FRRConfiguration) bool {
+	return cfg.Name == types.ManagedBGPConfigurationName && cfg.Namespace == config.ManagedBGP.FRRNamespace
+}
+
 func raSelectionChanged(oldObj, newObj *ratypes.RouteAdvertisements) bool {
 	return oldObj == nil || newObj == nil || oldObj.Generation != newObj.Generation
 }
 
 func (c *Controller) frrConfigurationNeedsUpdate(oldObj, newObj *frrtypes.FRRConfiguration) bool {
+	if c.aggregate != nil {
+		key, aggregate := aggregateKeyFromShard(newObj)
+		if !aggregate {
+			key, aggregate = aggregateKeyFromShard(oldObj)
+		}
+		if aggregate {
+			if newObj != nil {
+				_, _, own := c.aggregate.pending.observed(newObj)
+				if own {
+					return false
+				}
+			}
+			if c.aggregate.ready.Load() {
+				c.aggregate.store.invalidate(key)
+			}
+			c.aggregate.queue.Reconcile(key.String())
+			return false
+		}
+	}
 	generated := (oldObj != nil && strings.HasPrefix(oldObj.Name, generateName)) ||
 		(newObj != nil && strings.HasPrefix(newObj.Name, generateName))
 	// With EVPN, other RAs use generated prefixes to identify the VTEP owner.
@@ -2749,6 +2912,11 @@ func (c *Controller) frrConfigurationNeedsUpdate(oldObj, newObj *frrtypes.FRRCon
 }
 
 func (c *Controller) nadNeedsUpdate(oldObj, newObj *nadtypes.NetworkAttachmentDefinition) bool {
+	if oldObj == nil || newObj == nil || oldObj.Spec.Config != newObj.Spec.Config ||
+		!reflect.DeepEqual(oldObj.Labels, newObj.Labels) ||
+		oldObj.Annotations[types.OvnNetworkNameAnnotation] != newObj.Annotations[types.OvnNetworkNameAnnotation] {
+		c.aggregateInputs.Add(1)
+	}
 	var patchOwner string
 	if newObj != nil {
 		ra, held, own := c.pendingNAD.observed(newObj)
@@ -2816,19 +2984,6 @@ func (c *Controller) nadNeedsUpdate(oldObj, newObj *nadtypes.NetworkAttachmentDe
 		oldObj.Annotations[types.OvnNetworkNameAnnotation] != newObj.Annotations[types.OvnNetworkNameAnnotation]
 }
 
-// nodeNeedsUpdate tracks inputs to advertisement generation, including the
-// InternalIPs used to filter managed self-peers.
-func nodeNeedsUpdate(oldObj, newObj *corev1.Node) bool {
-	return oldObj == nil || newObj == nil ||
-		!reflect.DeepEqual(oldObj.Labels, newObj.Labels) ||
-		!reflect.DeepEqual(oldObj.Status.Addresses, newObj.Status.Addresses) ||
-		util.NodeSubnetAnnotationChanged(oldObj, newObj) ||
-		util.NodePrimaryDPUHostAddrAnnotationChanged(oldObj, newObj) ||
-		util.NodeL3GatewayAnnotationChanged(oldObj, newObj) ||
-		util.NodeChassisIDAnnotationChanged(oldObj, newObj) ||
-		util.NodeVTEPsAnnotationChanged(oldObj, newObj)
-}
-
 func uplinkStateNeedsUpdate(oldObj, newObj *uplinkv1alpha1.UplinkState) bool {
 	return oldObj == nil || newObj == nil || !reflect.DeepEqual(oldObj.Status, newObj.Status)
 }
@@ -2867,6 +3022,21 @@ func (c *Controller) reconcileFRRConfiguration(_ context.Context, key string) er
 	// A configuration we deleted ourselves affects no other RA, unless EVPN
 	// RAs use its prefixes to identify the VTEP owner.
 	if frrConfig == nil {
+		if c.aggregate != nil {
+			_, _, own := c.aggregate.pending.deletionObserved(key)
+			if own {
+				return nil
+			}
+			if c.aggregate.ready.Load() {
+				for _, group := range c.aggregate.store.keys() {
+					if group.namespace == namespace && strings.HasPrefix(name, group.baseName()+"-") {
+						c.aggregate.store.invalidate(group)
+						c.aggregate.queue.Reconcile(group.String())
+						return nil
+					}
+				}
+			}
+		}
 		ra, held, own := c.pendingFRR.deletionObserved(key)
 		if held {
 			c.raController.Reconcile(ra)
@@ -2880,6 +3050,13 @@ func (c *Controller) reconcileFRRConfiguration(_ context.Context, key string) er
 	// before and RAs that match it now. Requeue all RAs so each recomputes its
 	// selection and removes obsolete generated objects as well as adding new ones.
 	c.raController.ReconcileAll()
+
+	if c.aggregate != nil && c.aggregate.ready.Load() {
+		for _, key := range c.aggregate.store.keys() {
+			c.aggregate.store.invalidate(key)
+			c.aggregate.queue.Reconcile(key.String())
+		}
+	}
 
 	// on startup, we might be syncing a FRRConfiguration generated by us for a
 	// RouteAdvertisements that does not exist, so make sure to reconcile it so
@@ -2917,13 +3094,8 @@ func (c *Controller) reconcileNAD(_ context.Context, key string) error {
 	// RouteAdvertisements that does not longer exist, so make sure to reconcile
 	// annotated RouteAdvertisements so that the annotation is updated
 	// accordingly
-	if nad != nil && nad.Annotations[types.OvnRouteAdvertisementsKey] != "" {
-		var ras []string
-		err := json.Unmarshal([]byte(nad.Annotations[types.OvnRouteAdvertisementsKey]), &ras)
-		if err != nil {
-			return err
-		}
-		for _, ra := range ras {
+	if nad != nil {
+		for _, ra := range factory.NADRouteAdvertisementNames(nad) {
 			c.raController.Reconcile(ra)
 		}
 	}

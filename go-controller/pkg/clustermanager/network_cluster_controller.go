@@ -38,6 +38,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/persistentips"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/poddispatch"
 	objretry "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
@@ -61,8 +62,10 @@ type networkClusterController struct {
 	nodeReconciler *sharednode.NodeController
 
 	// retry framework for L2 pod ip allocation
-	podHandler *factory.Handler
-	retryPods  *objretry.RetryFramework
+	podHandler           *factory.Handler
+	podEvents            *poddispatch.Distributor
+	unregisterPodHandler func()
+	retryPods            *objretry.RetryFramework
 
 	// retry framework for persistent ip allocation
 	ipamClaimHandler    *factory.Handler
@@ -375,18 +378,8 @@ func (ncc *networkClusterController) hasPodAllocation() bool {
 }
 
 func (ncc *networkClusterController) hasNodeAllocation() bool {
-	// we only do node allocation on L3, L2, or the default network
-	switch ncc.TopologyType() {
-	case types.Layer3Topology:
-		// we need to allocate network IDs and subnets
-		return true
-	case types.Layer2Topology:
-		// we need to allocate network IDs
-		return true
-	default:
-		// we need to allocate network IDs and subnets
-		return !ncc.IsUserDefinedNetwork()
-	}
+	// Layer 2 still needs cleanup of legacy gateway tunnel IDs.
+	return !ncc.IsUserDefinedNetwork() || ncc.TopologyType() == types.Layer3Topology || ncc.TopologyType() == types.Layer2Topology
 }
 
 func (ncc *networkClusterController) allowPersistentIPs() bool {
@@ -401,10 +394,8 @@ func (ncc *networkClusterController) init(ctx context.Context) error {
 		return fmt.Errorf("failed to reset network status: %w", err)
 	}
 
-	networkID := ncc.GetNetworkID()
-
 	if ncc.hasNodeAllocation() {
-		ncc.nodeAllocator = node.NewNodeAllocator(networkID, ncc.GetNetInfo(), ncc.watchFactory.NodeCoreInformer().Lister(), ncc.kube, ncc.nodeClient)
+		ncc.nodeAllocator = node.NewNodeAllocator(ncc.GetNetInfo(), ncc.watchFactory.NodeCoreInformer().Lister(), ncc.kube, ncc.nodeClient)
 		err := ncc.nodeAllocator.Init(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to initialize host subnet ip allocator: %w", err)
@@ -722,18 +713,33 @@ func (ncc *networkClusterController) Start(ctx context.Context) error {
 
 		start = time.Now()
 		klog.Infof("Cluster manager network controller %q starting Pod watcher...", ncc.GetNetworkName())
-		podHandler, err := ncc.retryPods.WatchResource()
-		if err != nil {
+		if err := ncc.watchPods(ctx); err != nil {
 			return fmt.Errorf("unable to watch pods: %w", err)
 		}
-		ncc.podHandler = podHandler
 		klog.Infof("Cluster manager network controller %q completed watch Pods. Took: %v", ncc.GetNetworkName(), time.Since(start))
 	}
 
 	return nil
 }
 
+func (ncc *networkClusterController) watchPods(ctx context.Context) error {
+	if ncc.podEvents != nil {
+		unregister, err := ncc.retryPods.WatchWith(ctx, ncc.GetNetworkName(), ncc.podEvents.Register)
+		if err != nil {
+			return err
+		}
+		ncc.unregisterPodHandler = unregister
+		return nil
+	}
+	handler, err := ncc.retryPods.WatchResource()
+	ncc.podHandler = handler
+	return err
+}
+
 func (ncc *networkClusterController) Stop() {
+	if ncc.unregisterPodHandler != nil {
+		ncc.unregisterPodHandler()
+	}
 	close(ncc.stopChan)
 	ncc.wg.Wait()
 

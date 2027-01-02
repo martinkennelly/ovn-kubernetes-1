@@ -33,9 +33,20 @@ env:
   CI_IMAGE_PR_TAR: image-pr.tar
   CI_DIST_IMAGES_OUTPUT: dist/images/_output/
 
-  # To run CI over custom OVN
-  # OVN_REPO: https://github.com/ovn-org/ovn
-  # OVN_GITREF: main
+  # Fork-only e2e: build OVN and FRR from the accepted martinkennelly forks.
+  # Never target an upstream repository here.
+  OVN_REPO: https://github.com/martinkennelly/ovn
+  OVN_GITREF: review/a200-improvements
+  OVN_HEAD: dfae7986f7ddbbff4db11540d6d459070bfc0494
+  FRR_K8S_REPO: https://github.com/martinkennelly/frr-k8s
+  FRR_K8S_GIT_REF: review-a201-improvements
+  FRR_K8S_HEAD: 74faff4f09671c4e6342a1c90ce1e4154626003b
+  FRR_REPO: martinkennelly/frr
+  FRR_GITREF: review-a201-daemon-improvements
+  FRR_HEAD: 6c09a4a87f3015d91226f60b847424b9eab40222
+  FRR_DEPLOYED_IMAGE: localhost/a161-frr-daemon:6c09a4a87
+  FRR_K8S_FRR_IMAGE: localhost/a161-frr-daemon:6c09a4a87
+  FRR_IMAGE_TAR: frr-daemon.tar
 
 jobs:
   changes:
@@ -140,7 +151,10 @@ jobs:
             exit 0
         fi
 
-        if docker pull ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-fedora:${{ github.base_ref || github.ref_name }}; then
+        # The upstream image is only compatible with the upstream base branch.
+        # A fork's base branch may carry a different daemonset version, so
+        # build the base image from the checked-out fork base instead.
+        if [ "${{ github.repository }}" = "ovn-kubernetes/ovn-kubernetes" ] && docker pull ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-fedora:${{ github.base_ref || github.ref_name }}; then
             docker tag ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-fedora:${{ github.base_ref || github.ref_name }} ovn-daemonset-fedora:dev
 
             echo "BASE_IMAGE_RESTORED=true" >> "$GITHUB_OUTPUT"
@@ -173,6 +187,7 @@ jobs:
     - name: Build docker image - from base branch
       if: steps.is_base_image_build_needed.outputs.BASE_IMAGE_RESTORED != 'true' && success()
       run: |
+        test "$(git ls-remote "${OVN_REPO}" "refs/heads/${OVN_GITREF}" | awk '{print $1}')" = "${OVN_HEAD}"
         make -C dist/images \
           IMAGE=ovn-daemonset-fedora:dev \
           OVN_REPO=${{ env.OVN_REPO }} \
@@ -274,6 +289,7 @@ jobs:
       name: Build PR image - from current pr branch
       if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
       run: |
+        test "$(git ls-remote "${OVN_REPO}" "refs/heads/${OVN_GITREF}" | awk '{print $1}')" = "${OVN_HEAD}"
         pushd dist/images
           make IMAGE="${PR_IMAGE}" \
             OVN_REPO="${OVN_REPO}" \
@@ -321,6 +337,45 @@ jobs:
     - *build_pr_image
     - *cache_pr_image
     - *upload_pr_image
+
+  build-frr-daemon:
+    needs: changes
+    if: needs.changes.outputs.run_ci == 'true'
+    name: Build FRR daemon
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Check out reviewed FRR source
+      uses: actions/checkout@v6
+      with:
+        repository: ${{ env.FRR_REPO }}
+        ref: ${{ env.FRR_GITREF }}
+        path: frr
+        fetch-depth: 1
+
+    - name: Verify accepted FRR head
+      run: |
+        test "$(git -C frr rev-parse HEAD)" = "${FRR_HEAD}"
+        test "${FRR_DEPLOYED_IMAGE##*:}" = "${FRR_HEAD:0:9}"
+        test "${FRR_K8S_FRR_IMAGE}" = "${FRR_DEPLOYED_IMAGE}"
+
+    - name: Build FRR daemon image
+      run: |
+        pkgver="$(git -C frr show -s --format=%cd --date=format:%Y%m%d HEAD)"
+        test -n "${pkgver}"
+        docker build \
+          --build-arg PKGVER="${pkgver}" \
+          -t "${FRR_DEPLOYED_IMAGE}" \
+          -f frr/docker/alpine/Dockerfile \
+          frr
+
+    - name: Save FRR daemon image
+      run: docker save "${FRR_DEPLOYED_IMAGE}" -o "${FRR_IMAGE_TAR}"
+
+    - name: Upload FRR daemon image
+      uses: actions/upload-artifact@v7
+      with:
+        name: test-image-frr-daemon
+        path: ${{ env.FRR_IMAGE_TAR }}
 
   test-pr:
     needs: [ changes, go-cache ]
@@ -388,6 +443,7 @@ jobs:
     needs:
       - build-base
       - build-pr
+      - build-frr-daemon
     strategy:
       fail-fast: false
       matrix:
@@ -458,6 +514,11 @@ jobs:
       with:
         name: test-image-base
 
+    - name: Download FRR daemon image
+      uses: actions/download-artifact@v8
+      with:
+        name: test-image-frr-daemon
+
     - name: Disable ufw
       # For IPv6 and Dualstack, ufw (Uncomplicated Firewall) should be disabled.
       # Not needed for KIND deployments, so just disable all the time.
@@ -481,6 +542,7 @@ jobs:
     - name: Load docker image
       run: |
         docker load --input ${CI_IMAGE_BASE_TAR} && rm -rf ${CI_IMAGE_BASE_TAR}
+        docker load --input ${FRR_IMAGE_TAR} && rm -rf ${FRR_IMAGE_TAR}
         docker images || true
 
     - name: kind setup
@@ -690,7 +752,7 @@ jobs:
           - {"target": "traffic-flow-test-only", "gateway-mode": "shared", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "traffic-flow-tests": "1-24", "network-segmentation": "enable-network-segmentation"}
           - {"target": "tools", "gateway-mode": "local", "ipfamily": "dualstack", "disable-snat-multiple-gws": "SnatGW", "second-bridge": "1br", "cni-mode": "privileged", "network-segmentation": "enable-network-segmentation"}
           - {"target": "serial", "gateway-mode": "shared", "ipfamily": "ipv4", "disable-snat-multiple-gws": "snatGW", "second-bridge": "1br", "cni-mode": "privileged"}
-    needs: [ changes, build-pr, build-pr-ubuntu ]
+    needs: [ changes, build-pr, build-pr-ubuntu, build-frr-daemon ]
     if: ${{ !cancelled() && needs.changes.outputs.run_ci == 'true' }}
     env:
       JOB_NAME: "${{ matrix.target }}-${{ matrix.gateway-mode }}-${{ matrix.ipfamily }}-${{ matrix.disable-snat-multiple-gws }}-${{ matrix.second-bridge }}-${{ matrix.cni-mode }}-${{ matrix.image_family || 'fedora' }}"
@@ -849,6 +911,11 @@ jobs:
       with:
         name: ${{ env.CI_E2E_IMAGE_ARTIFACT }}
 
+    - name: Download FRR daemon image
+      uses: actions/download-artifact@v8
+      with:
+        name: test-image-frr-daemon
+
     - name: Disable containerd image store
       # Workaround for https://github.com/kubernetes-sigs/kind/issues/3795
       run: |
@@ -866,6 +933,7 @@ jobs:
     - name: Load docker image
       run: |
         docker load --input ${CI_E2E_IMAGE_TAR} && rm -rf ${CI_E2E_IMAGE_TAR}
+        docker load --input ${FRR_IMAGE_TAR} && rm -rf ${FRR_IMAGE_TAR}
         docker images || true
 
     - name: kind setup

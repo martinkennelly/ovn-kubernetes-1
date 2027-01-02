@@ -6,9 +6,220 @@ package routeadvertisements
 import (
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
+
+// rawConfigVRFScopes returns the VRFs whose top-level FRR state is present in
+// a controller-generated raw config. Unknown top-level statements are rejected
+// so callers can fail closed instead of guessing about ordering safety.
+func rawConfigVRFScopes(raw string) (map[string]struct{}, bool) {
+	scopes := map[string]struct{}{}
+	for line := range strings.Lines(raw) {
+		line = strings.TrimSuffix(line, "\n")
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		fields := strings.Fields(line)
+		switch {
+		case len(fields) == 1 && (fields[0] == "!" || fields[0] == "exit" || fields[0] == "exit-vrf"):
+		case len(fields) == 2 && fields[0] == "vrf" && fields[1] != "":
+			scopes[normalizeRawVRF(fields[1])] = struct{}{}
+		case len(fields) == 3 && fields[0] == "router" && fields[1] == "bgp":
+			if _, err := strconv.ParseUint(fields[2], 10, 32); err != nil {
+				return nil, false
+			}
+			scopes[""] = struct{}{}
+		case len(fields) == 5 && fields[0] == "router" && fields[1] == "bgp" && fields[3] == "vrf" && fields[4] != "":
+			if _, err := strconv.ParseUint(fields[2], 10, 32); err != nil {
+				return nil, false
+			}
+			scopes[normalizeRawVRF(fields[4])] = struct{}{}
+		default:
+			return nil, false
+		}
+	}
+	if len(scopes) == 0 {
+		return nil, false
+	}
+	return scopes, true
+}
+
+func normalizeRawVRF(vrf string) string {
+	if vrf == "default" {
+		return ""
+	}
+	return vrf
+}
+
+func disjointVRFScopes(a, b map[string]struct{}) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	for vrf := range a {
+		if _, overlap := b[vrf]; overlap {
+			return false
+		}
+	}
+	return true
+}
+
+// rawBlock is a top-level FRR statement and its indented body.
+type rawBlock struct {
+	header string
+	body   []string
+}
+
+// splitRawBlocks splits controller-generated raw config into top-level
+// statements. Top-level separators ("!", "exit", "exit-vrf") are dropped.
+func splitRawBlocks(raw string) []rawBlock {
+	var blocks []rawBlock
+	current := -1
+	for line := range strings.Lines(raw) {
+		line = strings.TrimSuffix(line, "\n")
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			switch strings.TrimSpace(line) {
+			case "!", "exit", "exit-vrf":
+				current = -1
+				continue
+			}
+			blocks = append(blocks, rawBlock{header: line})
+			current = len(blocks) - 1
+			continue
+		}
+		if current >= 0 {
+			blocks[current].body = append(blocks[current].body, line)
+		}
+	}
+	return blocks
+}
+
+var (
+	// generatedDefaultVRFBody is the exact address-family shape emitted by
+	// generateRawConfig for the default VRF. It is intentionally not a
+	// general FRR parser: any other statement fails closed.
+	generatedDefaultVRFBody = regexp.MustCompile(`\A` +
+		`( address-family ipv4 unicast\n` +
+		`(  neighbor \S+ allowas-in origin\n)+` +
+		` exit-address-family\n)?` +
+		`( address-family ipv6 unicast\n` +
+		`(  neighbor \S+ allowas-in origin\n)+` +
+		` exit-address-family\n)?` +
+		`( address-family l2vpn evpn\n` +
+		`(  neighbor \S+ activate\n  neighbor \S+ allowas-in origin\n)+` +
+		`  advertise-all-vni\n` +
+		`(  vni [0-9]+\n   route-target import \S+\n   route-target export \S+\n  exit-vni\n)*` +
+		` exit-address-family\n)?` +
+		`\z`)
+	generatedNeighborLine = regexp.MustCompile(`(?m)^  neighbor (\S+) (activate|allowas-in origin)\n`)
+	generatedEVPNPair     = regexp.MustCompile(`(?m)^  neighbor (\S+) activate\n  neighbor (\S+) allowas-in origin\n`)
+)
+
+// normalizeGeneratedDefaultVRF validates that raw contains exactly the
+// default-VRF router shape emitted by generateRawConfig and returns a
+// canonical form with neighbor lines removed plus the set of neighbor
+// identifiers. Anything outside the generated shape fails closed.
+func normalizeGeneratedDefaultVRF(raw string) (string, map[string]struct{}, bool) {
+	var router *rawBlock
+	asn := ""
+	for _, block := range splitRawBlocks(raw) {
+		fields := strings.Fields(block.header)
+		switch {
+		case len(fields) == 3 && fields[0] == "router" && fields[1] == "bgp":
+			if router != nil {
+				return "", nil, false
+			}
+			block := block
+			router = &block
+			asn = fields[2]
+			if _, err := strconv.ParseUint(asn, 10, 32); err != nil {
+				return "", nil, false
+			}
+		case len(fields) == 2 && fields[0] == "vrf" && normalizeRawVRF(fields[1]) != "":
+			// Non-default VRF scope is validated by rawConfigVRFScopes and
+			// must be disjoint, so its body cannot affect default-VRF order.
+		case len(fields) == 5 && fields[0] == "router" && fields[1] == "bgp" && fields[3] == "vrf" &&
+			normalizeRawVRF(fields[4]) != "":
+			if _, err := strconv.ParseUint(fields[2], 10, 32); err != nil {
+				return "", nil, false
+			}
+			// Non-default VRF routers are intentionally ignored: their
+			// scopes are disjoint from the other shard's non-default VRFs.
+		default:
+			// rawConfigVRFScopes rejects global/unknown top-level state
+			// before composability is considered. Fail closed here too.
+			return "", nil, false
+		}
+	}
+	if router == nil {
+		return "", nil, false
+	}
+
+	var normalized strings.Builder
+	normalized.WriteString("router bgp ")
+	normalized.WriteString(asn)
+	normalized.WriteByte('\n')
+	neighbors := map[string]struct{}{}
+	body := strings.Join(router.body, "\n")
+	if len(router.body) > 0 {
+		body += "\n"
+	}
+	if !strings.Contains(body, " address-family ") || !generatedDefaultVRFBody.MatchString(body) {
+		return "", nil, false
+	}
+	for _, match := range generatedNeighborLine.FindAllStringSubmatch(body, -1) {
+		neighbors[match[1]] = struct{}{}
+	}
+	for _, match := range generatedEVPNPair.FindAllStringSubmatch(body, -1) {
+		if match[1] != match[2] {
+			return "", nil, false
+		}
+	}
+	normalized.WriteString(generatedNeighborLine.ReplaceAllString(body, ""))
+	return normalized.String(), neighbors, true
+}
+
+// composableAggregateDefaultVRF reports whether the only overlapping VRF scope
+// is the default VRF and the controller-generated router blocks can be merged
+// in either order. Non-default VRF overlap remains fail-closed.
+func composableAggregateDefaultVRF(candidateVRFs, existingVRFs map[string]struct{}, candidateRaw, existingRaw string) bool {
+	intersection := map[string]struct{}{}
+	for vrf := range candidateVRFs {
+		if _, ok := existingVRFs[vrf]; ok {
+			intersection[vrf] = struct{}{}
+		}
+	}
+	if len(intersection) != 1 {
+		return false
+	}
+	if _, ok := intersection[""]; !ok {
+		return false
+	}
+	candidate, candidateNeighbors, ok := normalizeGeneratedDefaultVRF(candidateRaw)
+	if !ok {
+		return false
+	}
+	existing, existingNeighbors, ok := normalizeGeneratedDefaultVRF(existingRaw)
+	if !ok {
+		return false
+	}
+	if candidate != existing {
+		return false
+	}
+	for neighbor := range candidateNeighbors {
+		if _, overlap := existingNeighbors[neighbor]; overlap {
+			return false
+		}
+	}
+	return true
+}
 
 // generateRawConfig generates raw FRR configuration. Main purpose is to
 // generates EVPN config sections based on the provided selected networks

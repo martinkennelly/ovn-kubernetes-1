@@ -5,10 +5,72 @@ package routeadvertisements
 
 import (
 	"net/netip"
+	"reflect"
 	"testing"
 
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
 )
+
+func TestRawConfigVRFScopes(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want map[string]struct{}
+		ok   bool
+	}{
+		{
+			name: "default and non-default VRFs",
+			raw: `router bgp 65000
+			 exit-address-family
+			exit
+			!
+vrf blue
+ vni 100
+exit-vrf
+!
+router bgp 65000 vrf blue
+ address-family ipv4 unicast
+ exit-address-family
+exit
+!
+`,
+			want: map[string]struct{}{"": {}, "blue": {}},
+			ok:   true,
+		},
+		{
+			name: "default VRF only",
+			raw:  "router bgp 65000\nexit\n!\n",
+			want: map[string]struct{}{"": {}},
+			ok:   true,
+		},
+		{
+			name: "explicit default VRF name",
+			raw:  "router bgp 65000 vrf default\nexit\n!\n",
+			want: map[string]struct{}{"": {}},
+			ok:   true,
+		},
+		{
+			name: "unknown top-level statement",
+			raw:  "router bgp 65000\nexit\n!\nunknown value\n",
+		},
+		{
+			name: "indented body only",
+			raw:  " address-family ipv4 unicast\n",
+		},
+		{
+			name: "malformed router",
+			raw:  "router bgp 65000 vrf\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := rawConfigVRFScopes(tt.raw)
+			if ok != tt.ok || !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("rawConfigVRFScopes() = %v, %v; want %v, %v", got, ok, tt.want, tt.ok)
+			}
+		})
+	}
+}
 
 func TestGenerateRawConfig(t *testing.T) {
 	tests := []struct {

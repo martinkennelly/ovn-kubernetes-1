@@ -740,7 +740,16 @@ func (bnc *BaseNetworkController) isPodScheduledOnLocalNode(pod *corev1.Pod) boo
 
 // WatchPods starts the watching of the Pod resource and calls back the appropriate handler logic
 func (bnc *BaseNetworkController) WatchPods() error {
-	if bnc.podHandler != nil {
+	if bnc.podHandler != nil || bnc.unregisterPodHandler != nil {
+		return nil
+	}
+
+	if !bnc.IsDefault() && bnc.PodEvents != nil {
+		unregister, err := bnc.retryPods.WatchWith(context.Background(), bnc.GetNetworkName(), bnc.PodEvents.Register)
+		if err != nil {
+			return err
+		}
+		bnc.unregisterPodHandler = unregister
 		return nil
 	}
 

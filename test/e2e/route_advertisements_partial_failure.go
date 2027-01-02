@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
@@ -40,6 +41,70 @@ import (
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	utilnet "k8s.io/utils/net"
 )
+
+const (
+	aggregateFRRLabel              = "k8s.ovn.org/route-advertisements-aggregate"
+	aggregateFRRGroupLabel         = "k8s.ovn.org/route-advertisements-group"
+	aggregateFRRTemplateAnnotation = "k8s.ovn.org/route-advertisements-template"
+)
+
+// generatedFRRConfigurations returns the configurations published for one
+// RouteAdvertisement and peering template. The controller publishes either
+// legacy per-node objects labeled with the RA name or aggregate shards labeled
+// with the template and node, so tests must accept both representations.
+func generatedFRRConfigurations(
+	ctx context.Context,
+	frr frrclient.Interface,
+	namespace, raName, templateName string,
+) ([]frrapi.FRRConfiguration, error) {
+	configs, err := frr.ApiV1beta1().FRRConfigurations(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var generated []frrapi.FRRConfiguration
+	for _, cfg := range configs.Items {
+		if cfg.Labels[types.OvnRouteAdvertisementsKey] == raName &&
+			strings.HasPrefix(cfg.Annotations[types.OvnRouteAdvertisementsKey], raName+"/"+templateName+"/") {
+			generated = append(generated, cfg)
+			continue
+		}
+		if cfg.Labels[aggregateFRRLabel] == "true" &&
+			cfg.Annotations[aggregateFRRTemplateAnnotation] == namespace+"/"+templateName {
+			generated = append(generated, cfg)
+		}
+	}
+	return generated, nil
+}
+
+// generatedExportSelector builds a selector for the published exports of one
+// RA. Legacy objects carry the RA label; aggregate shards carry the group
+// label of their template and node, which is unique to this test's template.
+func generatedExportSelector(exports []frrapi.FRRConfiguration, raName string, nodeLabels []string) metav1.LabelSelector {
+	selector := metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: types.OvnRouteAdvertisementsNodeKey, Operator: metav1.LabelSelectorOpIn, Values: nodeLabels,
+		}},
+	}
+	groups := sets.New[string]()
+	legacy := false
+	for _, cfg := range exports {
+		if cfg.Labels[types.OvnRouteAdvertisementsKey] == raName {
+			legacy = true
+		}
+		if group := cfg.Labels[aggregateFRRGroupLabel]; group != "" {
+			groups.Insert(group)
+		}
+	}
+	if legacy {
+		selector.MatchLabels = map[string]string{types.OvnRouteAdvertisementsKey: raName}
+		return selector
+	}
+	selector.MatchLabels = map[string]string{aggregateFRRLabel: "true"}
+	selector.MatchExpressions = append(selector.MatchExpressions, metav1.LabelSelectorRequirement{
+		Key: aggregateFRRGroupLabel, Operator: metav1.LabelSelectorOpIn, Values: sets.List(groups),
+	})
+	return selector
+}
 
 // Temporary nodes let us exercise controller failures without damaging the
 // subnet annotations used by running workloads. They do not run FRR daemons:
@@ -129,17 +194,15 @@ var _ = ginkgo.Describe("BGP partial node configuration failure", feature.RouteA
 				g.Expect(condition).NotTo(gomega.BeNil(), "RA %s must report Degraded", ra.Name)
 				g.Expect(condition.ObservedGeneration).To(gomega.Equal(current.Generation), "Degraded must reflect the current RA generation")
 				g.Expect(condition.Status).To(gomega.Equal(expectedStatus), "RA %s must report Degraded=%s: %s", ra.Name, expectedStatus, condition.Message)
-				configs, err := frr.ApiV1beta1().FRRConfigurations(f.Namespace.Name).List(ctx, metav1.ListOptions{
-					LabelSelector: types.OvnRouteAdvertisementsKey + "=" + ra.Name,
-				})
+				configs, err := generatedFRRConfigurations(ctx, frr, f.Namespace.Name, ra.Name, "peers")
 				g.Expect(err).NotTo(gomega.HaveOccurred(), "list generated configurations for RA %s", ra.Name)
 				if failure != "" {
 					g.Expect(condition.Message).To(gomega.ContainSubstring(failure), "identify the failed node or template")
 				}
-				g.Expect(configs.Items).To(gomega.HaveLen(len(wantNodes)), "one working template per expected node")
+				g.Expect(configs).To(gomega.HaveLen(len(wantNodes)), "one working template per expected node")
 
 				byNode = map[string]frrapi.FRRConfiguration{}
-				for _, cfg := range configs.Items {
+				for _, cfg := range configs {
 					for _, name := range nodeNames {
 						if cfg.Labels[types.OvnRouteAdvertisementsNodeKey] == util.RouteAdvertisementsNodeLabel(name) {
 							byNode[name] = cfg
@@ -217,11 +280,9 @@ var _ = ginkgo.Describe("BGP partial node configuration failure", feature.RouteA
 			g.Expect(accepted).NotTo(gomega.BeNil(), "RA %s must report Accepted after the invalid edit", ra.Name)
 			g.Expect(accepted.ObservedGeneration).To(gomega.Equal(current.Generation), "rejection must reflect the invalid RA generation")
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse), "reject the invalid target VRF interface name")
-			configs, err := frr.ApiV1beta1().FRRConfigurations(f.Namespace.Name).List(ctx, metav1.ListOptions{
-				LabelSelector: types.OvnRouteAdvertisementsKey + "=" + ra.Name,
-			})
+			configs, err := generatedFRRConfigurations(ctx, frr, f.Namespace.Name, ra.Name, "peers")
 			g.Expect(err).NotTo(gomega.HaveOccurred(), "list configurations during withdrawal of rejected RA %s", ra.Name)
-			g.Expect(configs.Items).To(gomega.BeEmpty(), "withdraw configurations on all nodes after rejecting the RA")
+			g.Expect(configs).To(gomega.BeEmpty(), "withdraw configurations on all nodes after rejecting the RA")
 		}, 60*time.Second, time.Second).Should(gomega.Succeed(), "RA %s must be rejected and all its configurations withdrawn", ra.Name)
 		ginkgo.By("recreating both nodes after correcting the RA")
 		current, err = raf.K8sV1().RouteAdvertisements().Get(ctx, ra.Name, metav1.GetOptions{})
@@ -279,9 +340,9 @@ func testOverlaySNATRecovery(ctx ginkgo.SpecContext, f *framework.Framework, nod
 			g.Expect(err).To(gomega.MatchError(apierrors.IsNotFound, "NotFound"), "wait for CUDN %s to disappear", name)
 			_, err = nads.NetworkAttachmentDefinitions(name).Get(ctx, name, metav1.GetOptions{})
 			g.Expect(err).To(gomega.MatchError(apierrors.IsNotFound, "NotFound"), "wait for NAD %s/%s to disappear", name, name)
-			exports, err := frr.ApiV1beta1().FRRConfigurations(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: types.OvnRouteAdvertisementsKey + "=" + name})
+			exports, err := generatedFRRConfigurations(ctx, frr, deploymentconfig.Get().FRRK8sNamespace(), name, name)
 			g.Expect(err).NotTo(gomega.HaveOccurred(), "list exports for RA %s", name)
-			g.Expect(exports.Items).To(gomega.BeEmpty(), "withdraw all exports for RA %s", name)
+			g.Expect(exports).To(gomega.BeEmpty(), "withdraw all exports for RA %s", name)
 		}, 2*time.Minute, time.Second).Should(gomega.Succeed(), "remove users of the BGP subnets before releasing them")
 		framework.ExpectNoError(release(ctx), "release overlay subnets")
 	}, ginkgo.NodeTimeout(3*time.Minute))
@@ -309,7 +370,20 @@ func testOverlaySNATRecovery(ctx ginkgo.SpecContext, f *framework.Framework, nod
 	pods := e2epod.NewPodClient(f)
 	clientPod := pods.CreateSync(ctx, newAgnhostPodOnNode("client-0", nodes[0].Name, nil, "sleep", "infinity"))
 	pods.CreateSync(ctx, newAgnhostPodOnNode("client-1", nodes[1].Name, nil, "sleep", "infinity"))
-	framework.ExpectNoError(createRouteAdvertisements(ctx, f, ictx, name, "", selector, map[string]string{"name": "receive-all"}), "advertise %s through the external peer", name)
+	// Use a per-test peering template. Aggregate shards are keyed by template
+	// and node, so sharing receive-all would merge this test's exports with
+	// those of parallel specs.
+	receiveAll, err := configs.Get(ctx, "receive-all", metav1.GetOptions{})
+	framework.ExpectNoError(err, "get the receive-all peering template")
+	_, err = configs.Create(ctx, &frrapi.FRRConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"name": name}},
+		Spec:       *receiveAll.Spec.DeepCopy(),
+	}, metav1.CreateOptions{})
+	framework.ExpectNoError(err, "create the per-test peering template")
+	ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) error {
+		return configs.Delete(ctx, name, metav1.DeleteOptions{})
+	}, ginkgo.NodeTimeout(time.Minute))
+	framework.ExpectNoError(createRouteAdvertisements(ctx, f, ictx, name, "", selector, map[string]string{"name": name}), "advertise %s through the external peer", name)
 
 	// A server on the nodes' own subnet stays reachable after the UDN loses
 	// its imported routes. Send replies to pod addresses through the BGP peer.
@@ -374,9 +448,9 @@ func testOverlaySNATRecovery(ctx ginkgo.SpecContext, f *framework.Framework, nod
 
 	ginkgo.By("withdrawing only this RA's exports on the two nodes")
 	blockedNodes := []string{util.RouteAdvertisementsNodeLabel(nodes[0].Name), util.RouteAdvertisementsNodeLabel(nodes[1].Name)}
-	blocked := metav1.LabelSelector{MatchLabels: map[string]string{types.OvnRouteAdvertisementsKey: name}, MatchExpressions: []metav1.LabelSelectorRequirement{{
-		Key: types.OvnRouteAdvertisementsNodeKey, Operator: metav1.LabelSelectorOpIn, Values: blockedNodes,
-	}}}
+	initialExports, err := generatedFRRConfigurations(ctx, frr, deploymentconfig.Get().FRRK8sNamespace(), name, name)
+	framework.ExpectNoError(err, "list the initial exports")
+	blocked := generatedExportSelector(initialExports, name, blockedNodes)
 	listOpts := metav1.ListOptions{LabelSelector: metav1.FormatLabelSelector(&blocked)}
 	binding := denyTestFRRCreates(ctx, f, name, blocked)
 	dryRun := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
@@ -388,7 +462,7 @@ func testOverlaySNATRecovery(ctx ginkgo.SpecContext, f *framework.Framework, nod
 		g.Expect(err).NotTo(gomega.HaveOccurred(), "list the initial exports")
 		g.Expect(current.Items).To(gomega.HaveLen(2), "each node must have an export from the selected peering template")
 		for _, cfg := range current.Items {
-			cfg.ObjectMeta = metav1.ObjectMeta{GenerateName: cfg.GenerateName, Labels: cfg.Labels}
+			cfg.ObjectMeta = metav1.ObjectMeta{GenerateName: "dry-run-", Labels: cfg.Labels}
 			nodeLabel := cfg.Labels[types.OvnRouteAdvertisementsNodeKey]
 			_, err := configs.Create(ctx, &cfg, dryRun)
 			g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(deniedExportMessage)), "block recreation on %s", nodeLabel)
@@ -405,7 +479,10 @@ func testOverlaySNATRecovery(ctx ginkgo.SpecContext, f *framework.Framework, nod
 		g.Expect(current.Items).To(gomega.BeEmpty(), "both test exports must be withdrawn")
 		message := degradedMessage(g)
 		for _, node := range nodes {
-			g.Expect(message).To(gomega.ContainSubstring("/"+node.Name+":"), "recreation must fail on %s", node.Name)
+			g.Expect(message).To(gomega.Or(
+				gomega.ContainSubstring("/"+node.Name+":"),
+				gomega.ContainSubstring("on node "+node.Name+":"),
+			), "recreation must fail on %s", node.Name)
 		}
 	}, 90*time.Second, time.Second).Should(gomega.Succeed(), "observe both node failures")
 	expectSource(true)
@@ -422,9 +499,9 @@ func testOverlaySNATRecovery(ctx ginkgo.SpecContext, f *framework.Framework, nod
 	// The SNAT probes can outlast the RA's retries, and admission binding
 	// changes don't wake the controller. An equivalent selector queues this
 	// RA again while keeping the same peering template.
-	patch := []byte(`{"spec":{"frrConfigurationSelector":{
-		"matchLabels":null,"matchExpressions":[{"key":"name","operator":"In","values":["receive-all"]}]
-	}}}`)
+	patch := []byte(fmt.Sprintf(`{"spec":{"frrConfigurationSelector":{
+		"matchLabels":null,"matchExpressions":[{"key":"name","operator":"In","values":[%q]}]
+	}}}`, name))
 	_, err = ra.K8sV1().RouteAdvertisements().Patch(ctx, name, ktypes.MergePatchType, patch, metav1.PatchOptions{})
 	framework.ExpectNoError(err, "requeue RA %s after admission allows the client export", name)
 	gomega.Eventually(ctx, func(g gomega.Gomega) {
@@ -433,8 +510,14 @@ func testOverlaySNATRecovery(ctx ginkgo.SpecContext, f *framework.Framework, nod
 		g.Expect(current.Items).To(gomega.HaveLen(1), "only the client node should recover")
 		g.Expect(current.Items[0].Labels[types.OvnRouteAdvertisementsNodeKey]).To(gomega.Equal(blockedNodes[0]), "client node must have its export back")
 		message := degradedMessage(g)
-		g.Expect(message).To(gomega.ContainSubstring("/"+nodes[1].Name+":"), "the second node still fails")
-		g.Expect(message).NotTo(gomega.ContainSubstring("/"+nodes[0].Name+":"), "the client node recovered")
+		g.Expect(message).To(gomega.Or(
+			gomega.ContainSubstring("/"+nodes[1].Name+":"),
+			gomega.ContainSubstring("on node "+nodes[1].Name+":"),
+		), "the second node still fails")
+		g.Expect(message).NotTo(gomega.Or(
+			gomega.ContainSubstring("/"+nodes[0].Name+":"),
+			gomega.ContainSubstring("on node "+nodes[0].Name+":"),
+		), "the client node recovered")
 	}, 2*time.Minute, time.Second).Should(gomega.Succeed(), "restore one export while the RA remains degraded")
 	expectSource(false)
 }
@@ -447,7 +530,7 @@ func denyTestFRRCreates(ctx context.Context, f *framework.Framework, name string
 	admission := f.ClientSet.AdmissionregistrationV1()
 	policy := &admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: admissionv1.ValidatingAdmissionPolicySpec{
 		MatchConstraints: &admissionv1.MatchResources{
-			ObjectSelector: &metav1.LabelSelector{MatchLabels: selector.MatchLabels},
+			ObjectSelector: &selector,
 			ResourceRules: []admissionv1.NamedRuleWithOperations{{RuleWithOperations: admissionv1.RuleWithOperations{
 				Operations: []admissionv1.OperationType{admissionv1.Create},
 				Rule:       admissionv1.Rule{APIGroups: []string{frrapi.GroupVersion.Group}, APIVersions: []string{frrapi.GroupVersion.Version}, Resources: []string{"frrconfigurations"}},

@@ -9,6 +9,12 @@ const (
 	// ManagedBGPConfigurationName identifies the shared full-mesh BGP template.
 	ManagedBGPConfigurationName = "ovnk-managed-bgp"
 
+	// ManagedBGPTemplateLabel is used as the node-selector key of the shared
+	// full-mesh FRRConfiguration. No node carries this label, so FRR-K8s does
+	// not apply the template directly; the route advertisements controller
+	// renders per-node configurations from it instead.
+	ManagedBGPTemplateLabel = "k8s.ovn.org/managed-bgp-template"
+
 	// Default network name
 	DefaultNetworkName           = "default"
 	DefaultNetworkControllerName = "default-network-controller"
@@ -233,6 +239,11 @@ const (
 	OvnK8sTopoAnno            = OvnK8sPrefix + "/" + "topology-version"
 	OvnK8sSmallMTUTaintKey    = OvnK8sPrefix + "/" + "mtu-too-small"
 	OvnRouteAdvertisementsKey = OvnK8sPrefix + "/route-advertisements"
+	// OvnRouteAdvertisementsAggregateKey labels the shared FRRConfigurations
+	// published by the RouteAdvertisements aggregate controller. Aggregate
+	// shards have no single owning RA, so they cannot carry
+	// OvnRouteAdvertisementsKey.
+	OvnRouteAdvertisementsAggregateKey = OvnK8sPrefix + "/route-advertisements-aggregate"
 	// OvnRouteAdvertisementsValidatedKey annotates a FRRConfiguration
 	// generated from input validated by the RouteAdvertisements controller
 	OvnRouteAdvertisementsValidatedKey = OvnK8sPrefix + "/route-advertisements-validated"

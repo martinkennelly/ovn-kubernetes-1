@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"slices"
-	"strings"
 	"time"
 
 	frrclient "github.com/metallb/frr-k8s/pkg/client/clientset/versioned"
@@ -62,16 +61,13 @@ var _ = ginkgo.Describe("BGP: managed self-peer filtering", feature.RouteAdverti
 			gomega.Eventually(ctx, func(g gomega.Gomega) {
 				source, err := frr.ApiV1beta1().FRRConfigurations(namespace).Get(ctx, types.ManagedBGPConfigurationName, metav1.GetOptions{})
 				g.Expect(err).NotTo(gomega.HaveOccurred(), "read full-mesh template during cleanup")
-				configs, err := frr.ApiV1beta1().FRRConfigurations(namespace).List(ctx, metav1.ListOptions{LabelSelector: types.OvnRouteAdvertisementsKey})
+				configs, err := frr.ApiV1beta1().FRRConfigurations(namespace).List(ctx, metav1.ListOptions{})
 				g.Expect(err).NotTo(gomega.HaveOccurred(), "list generated configurations during cleanup")
 				configs.Items = append(configs.Items, *source)
 				for _, cfg := range configs.Items {
 					if cfg.Name != source.Name {
-						key := strings.Split(cfg.Annotations[types.OvnRouteAdvertisementsKey], "/")
-						if len(key) != 3 || key[1] != source.Name {
-							continue
-						}
-						g.Expect(key[2]).NotTo(gomega.Equal(name), "temporary node configuration deleted")
+						g.Expect(cfg.Labels[types.OvnRouteAdvertisementsNodeKey]).NotTo(
+							gomega.Equal(util.RouteAdvertisementsNodeLabel(name)), "temporary node configuration deleted")
 					}
 					for _, router := range cfg.Spec.BGP.Routers {
 						for _, peer := range router.Neighbors {
@@ -133,15 +129,11 @@ var _ = ginkgo.Describe("BGP: managed self-peer filtering", feature.RouteAdverti
 					g.Expect(peers).NotTo(gomega.ContainElement(ip), "template removes old node IP")
 				}
 				g.Expect(expected).NotTo(gomega.BeEmpty(), "retain real cluster peers")
-				configs, err := frr.ApiV1beta1().FRRConfigurations(namespace).List(ctx, metav1.ListOptions{LabelSelector: types.OvnRouteAdvertisementsKey + "=" + raName})
+				configs, err := generatedFRRConfigurations(ctx, frr, namespace, raName, source.Name)
 				g.Expect(err).NotTo(gomega.HaveOccurred(), "list generated configurations")
 				found, foundOther := false, false
-				for _, cfg := range configs.Items {
-					key := cfg.Annotations[types.OvnRouteAdvertisementsKey]
-					if !strings.HasPrefix(key, raName+"/"+source.Name+"/") {
-						continue
-					}
-					if key != raName+"/"+source.Name+"/"+name {
+				for _, cfg := range configs {
+					if cfg.Labels[types.OvnRouteAdvertisementsNodeKey] != util.RouteAdvertisementsNodeLabel(name) {
 						// Another node must replace the old peer address too. The
 						// temporary node's own filtered peer list can stay unchanged.
 						foundOther = true
